@@ -44,6 +44,16 @@ node --test test/sdk-contract.test.cjs     # 判据：pass 全绿且 skipped 0
 
 **按主机加的请求头只有 OpenCode 一家**（`provider-request.cjs` 的 `providerHeaders()`）：主机为 `opencode.ai` 或其子域时，带 `user-agent: devin-fusion-byok/<版本>` 与 `x-opencode-session`。OpenCode Go 缺后者直接 400 `missing_session_id`（见 https://opencode.ai/docs/go/#where-can-i-use-it）。会话号取 f27 `prompt_cache_key`（缺失时退回首条消息的 `messageId`）的 sha256 前 32 位，原生标识不出本机；两者都没有时不编造会话号。其他主机不加任何头。
 
+## 出站约束：SDK 已证实的三条（2026-11-28 核对 1.14.0 / 7.65.0）
+
+| 约束 | 出处 | 我们的处理 |
+| --- | --- | --- |
+| OpenAI 函数名必须匹配 `[A-Za-z0-9_-]`、最长 64 | `openai-node/src/resources/shared.ts` 的 `FunctionDefinition.name` 注释原文 | **不校验**。本机 717 个含工具名事件、17 个去重名全部合规；判据是出现 400 且正文点名工具名/名称非法时再实现清洗，且必须两遍映射（改名要能在 tool_call 回放时还原） |
+| 工具重名是硬 400：`error_code: 'tool_name_conflict'` | `anthropic-sdk-typescript` 的 `ToolNameConflictError`，`@throws` 挂在 `Messages.create`/`stream` 上 | **发送前按名去重**（`protocol/tool-list.cjs` 的 `uniqueTools`，chat/Responses/Anthropic 三个 builder 共用），保留首个定义 |
+| 重试提示：`x-should-retry` 优先，可重试状态为 `408/409/429/≥500`，`retry-after-ms` 先于 `retry-after`（秒或 HTTP-date），**hint > 60s 即丢弃并退回默认退避** | 两个 SDK 的 `client.ts` 逐行同构（Anthropic 与 OpenAI 一致） | **未实现**：我们只读 402/400/429 的状态与正文，不读任何重试头；auto-continue 是 2s→30s 指数退避。无 429 实测，实现时按本行语义，**不要按 `.refs/WindsurfAPI/src/reset-hints.js`**（它 6h 才截断、无 `retry-after-ms`、无 `x-should-retry`） |
+
+**Anthropic 工具名的字符集与长度在 SDK 里没有记载**（`Tool.name` 只有一句 “Name of the tool.”），外部实现注释里的「1–128」**无 SDK 依据**，不得当作事实引用。
+
 ## 刻意不发：SDK 有、原生无法表达
 
 判据是「ACP 请求里有没有对应控制位」。没有控制位就不发——发了等于替用户做决定，且第三方兼容网关更容易 400。
