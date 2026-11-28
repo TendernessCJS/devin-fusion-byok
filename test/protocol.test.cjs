@@ -186,6 +186,19 @@ test('Responses and Chat requests preserve history, pictures and exact tool defi
   }
 });
 
+test('a duplicated tool name collapses to its first definition on every wire format', () => {
+  const tool = (name, description) => ({ name, description, parameters: { type: 'object', properties: {} } });
+  const request = { systemPrompt: '', messages: [],
+    tools: [tool('read', 'first'), tool('read', 'second'), tool('edit', 'third')], toolChoice: { name: 'read' } };
+  for (const apiFormat of ['chat-completions', 'openai-responses', 'anthropic']) {
+    const body = buildRequestBody(request, { model: 'chosen-model' }, { apiFormat });
+    const names = body.tools.map(entry => (entry.function || entry).name);
+    assert.deepEqual(names, ['read', 'edit'], `${apiFormat} sends one entry per name`);
+    assert.equal((body.tools[0].function || body.tools[0]).description, 'first', `${apiFormat} keeps the first definition`);
+    assert.equal((body.tool_choice.function || body.tool_choice).name, 'read', `${apiFormat} still selects the surviving tool`);
+  }
+});
+
 test('openai menu format selects Chat Completions and configured output limit is retained', () => {
   const request = parseChat(nativeRequest());
   const chatBody = buildRequestBody(request, { model: 'chosen-model', maxOutputTokens: 8192 }, { apiFormat: 'openai', maxTokens: 4096 });

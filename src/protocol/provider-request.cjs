@@ -3,6 +3,7 @@
 const { createHash } = require('node:crypto');
 const { version } = require('../../package.json');
 const { isAnthropicFormat, buildAnthropicBody, attachmentUnsupported } = require('./anthropic.cjs');
+const { uniqueTools } = require('./tool-list.cjs');
 const { STATE_PREFIX, MAX_STATE_BYTES, stateScope, replayVerdict } = require('./state-envelope.cjs');
 
 function isChatFormat(format = '') { return /chat[-_\/]?completions|^(?:chat|openai)$/.test(format); }
@@ -144,10 +145,14 @@ function buildRequestBody(request, route, provider, onState = () => {}, options 
     else body.reasoning = { effort: route.effort, ...(route.effort === 'none' ? {} : { summary: 'auto' }) };
   }
   if (request.tools?.length) {
+    // Duplicated names are collapsed first: Chat/Responses tolerate them, but
+    // the model could never call the second one and Anthropic rejects the whole
+    // request, so the three formats must see the same list.
+    const tools = uniqueTools(request.tools);
     // Native strict is a plain proto3 bool, so an unset field and an explicit
     // false are indistinguishable; always send the boolean, because omitting it
     // lets a Responses server auto-enable strict validation on a compatible schema.
-    body.tools = request.tools.map(tool => {
+    body.tools = tools.map(tool => {
       // Upstream Chat Completions now supports custom tools too, but we still
       // declare and select them function-shaped to keep the compatibility surface.
       if (chat) return { type: 'function', function: { name: tool.name, description: tool.description, parameters: tool.parameters, strict: tool.strict === true } };
@@ -161,7 +166,7 @@ function buildRequestBody(request, route, provider, onState = () => {}, options 
       return { type: 'function', name: tool.name, description: tool.description, parameters: tool.parameters, strict: tool.strict === true };
     });
     const choice = request.toolChoice;
-    const customNames = new Set(request.tools.filter(tool => tool.isCustomTool === true).map(tool => tool.name));
+    const customNames = new Set(tools.filter(tool => tool.isCustomTool === true).map(tool => tool.name));
     if (choice?.name) body.tool_choice = chat ? { type: 'function', function: { name: choice.name } }
       : customNames.has(choice.name) ? { type: 'custom', name: choice.name } : { type: 'function', name: choice.name };
     else if (choice) {

@@ -1,5 +1,7 @@
 'use strict';
 
+const { uniqueTools } = require('./tool-list.cjs');
+
 // Anthropic Messages API support. Requests are translated from the neutral
 // Devin request shape; streamed events are adapted into Chat Completions-style
 // chunks so the shared processor and monitor handle them unchanged.
@@ -137,7 +139,9 @@ function buildAnthropicBody(request, route, provider, options = {}) {
   if (EFFORTS.has(effort)) body.output_config = { effort };
   if (request.tools?.length) {
     // Anthropic Messages has no custom tool type; custom tools stay function-shaped.
-    body.tools = request.tools.map(tool => ({ name: tool.name, description: tool.description,
+    // Repeated names collapse first: this upstream rejects them outright
+    // (`tool_name_conflict`), so the list has to match the other builders'.
+    body.tools = uniqueTools(request.tools).map(tool => ({ name: tool.name, description: tool.description,
       input_schema: tool.parameters && typeof tool.parameters === 'object' ? tool.parameters : { type: 'object', properties: {} },
       ...(tool.strict === true ? { strict: true } : {}) }));
     // Forced choices only degrade to auto after the provider refuses them (400 on tool_choice).
