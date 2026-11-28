@@ -111,6 +111,12 @@ function classifyErrorDetail(detail) {
 // rewrite: the reference uses an unbounded `.*`, we bound it to 40 chars and
 // forbid `.` so two unrelated JSON fields cannot pair up. Returns a fixed enum
 // token, never the detail itself.
+// Direction matters: the reference serves the OPPOSITE direction (it exposes
+// the upstream to external clients), so its classifier reads the upstream's
+// bodies and its output is that project's own error envelope. We run on
+// third-party provider bodies, so only the wording patterns carry over —
+// never its envelope fields (quotaPeriod and friends). Keeping the body out
+// of the log is the point: only this fixed token leaves this function.
 function classifyQuotaDetail(detail, { anthropicRateLimit = false } = {}) {
   if (typeof detail !== 'string' || !detail) return null;
   // A structured exact code wins outright: it cannot be confused with the
