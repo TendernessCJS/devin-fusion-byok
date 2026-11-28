@@ -201,6 +201,18 @@ test('Responses cache writes are optional monitoring data and do not change ACP 
   }
 });
 
+test('retry hints are recorded as tokens and leave the retry decision untouched', async t => {
+  const observation = await run(t, { format: 'openai', handler: ({ up }) => {
+    up.writeHead(429, { 'content-type': 'application/json', 'retry-after': '1234', 'x-should-retry': 'false' });
+    up.end(JSON.stringify({ error: { type: 'rate_limit_error', message: 'hint-body-sentinel' } }));
+  } });
+  assertObservation(observation, { code: 'upstream_http', text: 'Provider returned HTTP 429.', stop: 13, hits: 1 });
+  const entry = observation.logs.find(event => event.event === 'chat-error');
+  assert.equal(entry.retryHint, 'retry-after:>60s');
+  assert.equal(entry.shouldRetry, 'false');
+  assert.ok(!Object.keys(entry).includes('retry-after'), 'headers are never copied to the record');
+});
+
 test('only recognized Anthropic quota details specialize a 429', async t => {
   const hardText = 'Provider account has insufficient balance.';
   const genericText = 'Provider returned HTTP 429.';

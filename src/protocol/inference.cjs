@@ -13,7 +13,7 @@ const { createTracker } = require('./tracker.cjs');
 const { anthropicHeaders, createAnthropicAdapter, inspectToolPairing } = require('./anthropic.cjs');
 const { STATE_PREFIX, MAX_STATE_BYTES, stateScope, sizeBucket } = require('./state-envelope.cjs');
 const { STANDARD_CHAT_FINISH, endpoint, providerHeaders, buildRequestBody } = require('./provider-request.cjs');
-const { readErrorDetail, parseEvent, events, classifyErrorDetail, classifyQuotaDetail, enumValue, providerErrorCode } = require('./provider-events.cjs');
+const { readErrorDetail, parseEvent, events, classifyErrorDetail, classifyQuotaDetail, classifyRetryHint, enumValue, providerErrorCode } = require('./provider-events.cjs');
 const { createStreamWriter } = require('./stream-writer.cjs');
 const { createStreamProcessor } = require('./stream-processor.cjs');
 const { openUpstream, transportDetail } = require('./request-policy.cjs');
@@ -50,6 +50,10 @@ async function serveChat({ request, route, provider, res, signal, log = () => {}
   let classifiedCode = 'upstream_network';
   let signatureMentioned = false;
   let quotaExhausted = false;
+  // Observability only: the retry hints are reduced to fixed tokens and never
+  // change the decision or its delay (that lives in auto-continue, which sees
+  // no headers). One real 429 is the evidence that decides whether they should.
+  let retryHint = null, shouldRetry = null;
   // Each Response body can be consumed once, so degrade rules and the final
   // classification share the same read per response object.
   const errorDetails = new WeakMap();
@@ -205,6 +209,7 @@ async function serveChat({ request, route, provider, res, signal, log = () => {}
       // reduced to a flag — the detail itself is never logged.
       quotaExhausted = upstream.status === 402;
       if (upstream.status === 400 || upstream.status === 429) {
+        ({ hint: retryHint, shouldRetry } = classifyRetryHint(upstream.headers));
         try {
           const detail = await readDetail(upstream);
           if (upstream.status === 400) signatureMentioned = classifyErrorDetail(detail) !== null;
@@ -334,7 +339,7 @@ async function serveChat({ request, route, provider, res, signal, log = () => {}
     }
     outcomeCode = classifiedCode;
     const transport = transportDetail(err);
-    record({ event: 'chat-error', model: route.model, status, code: classifiedCode, requestId: id, ...(classifiedCode === 'upstream_http' && status === 400 && signatureMentioned ? { diagnostic: 'signature-mentioned' } : {}), ...(classifiedCode === 'upstream_quota' ? { diagnostic: 'quota-exhausted' } : {}), ...(typeof err?.detail === 'string' && err.detail ? { detail: err.detail } : {}), ...(transport ? { transport } : {}), ...(connectAttempts.length > 1 ? { attempts: connectAttempts } : {}), ...failureShape() });
+    record({ event: 'chat-error', model: route.model, status, code: classifiedCode, requestId: id, ...(classifiedCode === 'upstream_http' && status === 400 && signatureMentioned ? { diagnostic: 'signature-mentioned' } : {}), ...(classifiedCode === 'upstream_quota' ? { diagnostic: 'quota-exhausted' } : {}), ...(retryHint ? { retryHint } : {}), ...(shouldRetry ? { shouldRetry } : {}), ...(typeof err?.detail === 'string' && err.detail ? { detail: err.detail } : {}), ...(transport ? { transport } : {}), ...(connectAttempts.length > 1 ? { attempts: connectAttempts } : {}), ...failureShape() });
     return { status, error: true, code: classifiedCode, requestId: id };
   } finally {
     try { onMetrics(metrics.finish(outcome, status, outcomeCode)); } catch {}

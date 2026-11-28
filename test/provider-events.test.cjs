@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { events, parseEvent, classifyErrorDetail, classifyQuotaDetail } = require('../src/protocol/provider-events.cjs');
+const { events, parseEvent, classifyErrorDetail, classifyQuotaDetail, classifyRetryHint } = require('../src/protocol/provider-events.cjs');
 
 async function* body(...chunks) { for (const chunk of chunks) yield typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk; }
 async function collect(chunks, options) {
@@ -107,6 +107,29 @@ test('classifyErrorDetail returns only the enum token or null', () => {
   const result = classifyErrorDetail(noisy);
   assert.equal(result, 'signature-mentioned');
   assert.ok(!result.includes('x'), 'the enum never carries detail text');
+});
+
+test('classifyRetryHint reduces retry headers to fixed tokens only', () => {
+  const headers = pairs => ({ get: name => (name in pairs ? pairs[name] : null) });
+  const cases = [
+    [{}, { hint: null, shouldRetry: null }],
+    [{ 'retry-after-ms': '1500' }, { hint: 'retry-after:<=5s', shouldRetry: null }],
+    [{ 'retry-after': '30' }, { hint: 'retry-after:5s-60s', shouldRetry: null }],
+    [{ 'retry-after': '300' }, { hint: 'retry-after:>60s', shouldRetry: null }],
+    [{ 'retry-after': '0' }, { hint: 'retry-after:<=5s', shouldRetry: null }],
+    [{ 'retry-after': '-5' }, { hint: 'retry-after:invalid', shouldRetry: null }],
+    [{ 'retry-after': 'Wed, 21 Oct 2026 07:28:00 GMT' }, { hint: 'retry-after:date', shouldRetry: null }],
+    [{ 'retry-after': '-2' }, { hint: 'retry-after:invalid', shouldRetry: null }],
+    [{ 'retry-after-ms': 'later' }, { hint: 'retry-after:invalid', shouldRetry: null }],
+    [{ 'retry-after-ms': '600000', 'retry-after': '30' }, { hint: 'retry-after:>60s', shouldRetry: null }],
+    [{ 'x-should-retry': 'false' }, { hint: null, shouldRetry: 'false' }],
+    [{ 'x-should-retry': 'true', 'retry-after': '7' }, { hint: 'retry-after:5s-60s', shouldRetry: 'true' }],
+    [{ 'x-should-retry': 'maybe' }, { hint: null, shouldRetry: null }],
+    [{ 'retry-after': '   ' }, { hint: null, shouldRetry: null }]
+  ];
+  for (const [input, expected] of cases) assert.deepEqual(classifyRetryHint(headers(input)), expected, JSON.stringify(input));
+  assert.deepEqual(classifyRetryHint(undefined), { hint: null, shouldRetry: null }, 'a missing header bag classifies to nothing');
+  for (const [, expected] of cases) assert.ok(!/^\d|GMT/.test(expected.hint || ''), 'the enum never carries the raw value');
 });
 
 test('classifyQuotaDetail returns only the enum token or null', () => {

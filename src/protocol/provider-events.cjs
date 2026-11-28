@@ -145,6 +145,41 @@ function classifyQuotaDetail(detail, { anthropicRateLimit = false } = {}) {
   return quota ? 'quota-exhausted' : null;
 }
 
+// The retry hints a provider or gateway may attach to a failed attempt:
+// `retry-after-ms`, `retry-after` (seconds or an HTTP-date) and
+// `x-should-retry`. Both official SDKs read exactly these, and both discard an
+// implausible wait (>60s, negative or unparsable) in favour of their own
+// backoff. We only classify them into fixed tokens for the record — no
+// behaviour depends on them yet, and the values themselves never reach the log.
+function hintTokenOf(millis) {
+  if (!Number.isFinite(millis) || millis < 0) return 'retry-after:invalid';
+  if (millis <= 5000) return 'retry-after:<=5s';
+  if (millis <= 60000) return 'retry-after:5s-60s';
+  return 'retry-after:>60s';
+}
+
+function classifyRetryHint(headers) {
+  const read = name => {
+    const value = typeof headers?.get === 'function' ? headers.get(name) : null;
+    return typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
+  };
+  const should = read('x-should-retry');
+  const shouldRetry = should === 'true' ? 'true' : should === 'false' ? 'false' : null;
+  let hint = null;
+  const millis = read('retry-after-ms');
+  if (millis !== null) hint = hintTokenOf(Number(millis));
+  else {
+    const after = read('retry-after');
+    if (after !== null) {
+      if (/^\d+(?:\.\d+)?$/.test(after)) hint = hintTokenOf(Number(after) * 1000);
+      // An HTTP-date starts with a weekday; Date.parse also accepts strings
+      // such as "-2" as a calendar date, so the shape is checked first.
+      else hint = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)/i.test(after) && Number.isFinite(Date.parse(after)) ? 'retry-after:date' : 'retry-after:invalid';
+    }
+  }
+  return { hint, shouldRetry };
+}
+
 function usageSnapshot(data, chat) {
   const usage = chat ? data?.usage : data?.response?.usage;
   if (!usage || typeof usage !== 'object') return null;
@@ -165,4 +200,4 @@ function usageSnapshot(data, chat) {
 const enumValue = value => typeof value === 'string' && /^[A-Za-z_$][\w$]{0,47}$/.test(value) ? value : null;
 const providerErrorCode = data => enumValue(data?.error?.code) || enumValue(data?.response?.error?.code) || enumValue(data?.code);
 
-module.exports = { readErrorDetail, parseEvent, events, usageSnapshot, classifyErrorDetail, classifyQuotaDetail, enumValue, providerErrorCode };
+module.exports = { readErrorDetail, parseEvent, events, usageSnapshot, classifyErrorDetail, classifyQuotaDetail, classifyRetryHint, enumValue, providerErrorCode };

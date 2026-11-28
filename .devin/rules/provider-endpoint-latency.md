@@ -68,8 +68,18 @@ DeepSeek Anthropic provider 的 4816 条记录中有 8 条非 success；当时�
   1. **HTTP 402 直判、不等正文**（`readDetail` 不被调用，延迟 body 不会拖慢终态）；
   2. **HTTP 400/429** 读一次 body 分类：先试 `JSON.parse` 结构化精确白名单（`error.code`/`code` 精确等于 `insufficient_quota` → 配额，`type`/`message` 里的限流词不挡）；**未命中精确白名单 code 时**正文启发式限流优先——`rate limit`/`too many requests`/`retry-after`/`per minute` 等先短路返回 null（否则 Gemini 每分钟限流的 `Quota exceeded … per minute` 会被误判成余额不足），之后才试配额模式（逐字来自 `.refs/WindsurfAPI/src/devin-connect.js` 的 `classifyUpstreamError` QUOTA 分支：`insufficient…`、`out of …`、`(credit|quota|balance|allowance|usage)…(exceeded|exhausted|depleted|used up)`、`on.?demand…`、`running out of…`，含**参考实现真机**观测到的 `…quota has been exhausted` body（本仓真机配额命中共 4 次，2026-11-27、`deepseek-flash`，**全部为 HTTP 402 直判**、响应体未被读取；正文启发式至今 0 次真实命中，等价于未经真机验证的兜底）；唯一改写是 `insufficient…` 由无界 `.*` 收紧为 ≤40 字符且不跨 `.`；早期加的 `credit balance is too low` 与中文 `余额不足` 已移除，无本项目实测依据）；**方向不同，只借措辞不借信封**：该参考实现是反方向服务（把上游暴露给外部客户端），它分类的是上游服务器返回给自己的 body、产物是它自己的错误信封（如 `quotaPeriod`），我们分类的是第三方 provider 的 body、产物只有本仓固定枚举，信封字段一律不移植；400 同时保留签名取证；
   3. **流内帧三处位置**都取 `data.error.code || data.response.error.code || data.code` 写入 `err.providerCode`，精确等于 `insufficient_quota` 时提升 `upstream_stream_error` → `upstream_quota`（chat 与 responses 路径相同），其它 code 与无 code 的帧维持 `upstream_stream_error`。
-  隐私与预算不变：响应体只归约成**布尔标记**，原文不落日志、不进文案；命中时 `chat-error` 带 `diagnostic: 'quota-exhausted'`；该类错误在 `TERMINAL_BLOCKER_RE` 内 **0 次自动重试**；响应体无标记的限流类 429 仍是 `upstream_http`，照常可重试 5 次。边界：启发式来自参考实现 + 合成测试，**本项目尚无真实 quota 样本**；流内路径实机 0 次命中、仅测试覆盖，真机出现再扩表白名单。
+  隐私与预算不变：响应体只归约成**布尔标记**，原文不落日志、不进文案；命中时 `chat-error` 带 `diagnostic: 'quota-exhausted'`；该类错误在 `TERMINAL_BLOCKER_RE` 内 **0 次自动重试**；响应体无标记的限流类 429 仍是 `upstream_http`，照常可重试 5 次。边界：启发式来自参考实现 + 合成测试，本仓真实配额命中只出现过 402（2026-11-27、4 次、均为状态直判，响应体未读取）；400/429 的**正文启发式本机 0 次命中**，流内路径同样仅测试覆盖，真机出现再扩表白名单。
 - Anthropic HTTP 429 的额外精确分支：`error.details.error_code` 为 `contract_spend_limit_reached` / `enforced_spend_limit_reached` 走配额终态，为 `ramp_limit_exceeded` 保留临时 429，其余走原判据。只覆盖已有有界读取，不扩大到 SSE 或改重试预算；用合成报文验证，真实兼容端点未验证。
+
+## 重试提示头的分层策略（2026-11-28）
+
+官方 SDK（OpenAI 7.65.0 / Anthropic 1.14.0 的 `client.ts`，逐行同构）分两层：**决策层**先看 `x-should-retry: true|false`，否则只看状态是否属 `408/409/429/≥500`；**延迟层**按 `retry-after-ms` → `retry-after`（秒或 HTTP-date）取等待，解析失败/负数/**>60s 一律丢弃**并退回抖动退避。提示头不参与「是否重试」。
+
+我们分层错位：看得到头的 `inference.cjs` 不重试；真正重试的 `auto-continue.cjs`（429 属 `TRANSIENT_HTTP_RE`，5 次/10 分钟、2s→30s）看不到头，所以提示头落不到「同一层既判断又等待」。
+
+现状只观测：400/429 时 `classifyRetryHint` 归约为 `chat-error.retryHint`（`<=5s|5s-60s|>60s|date|invalid`）与 `shouldRetry`（`true|false`），原值不落日志。
+
+行为层待首次真实 429 再做，顺序是：`x-should-retry:false` → 先做决策层（终止分类进 `TERMINAL_BLOCKER_RE`）；`<=5s` → 请求内短等待（不占第一响预算）；`>60s`/`invalid` → 不做。**禁止**照 `.refs/WindsurfAPI/src/reset-hints.js`（6h 才截断、缺两个头）。
 
 ## 供应商侧首字节前连接失败的有界重试（Devin 3.11.216 / CLI 3000.11.216）
 
