@@ -5,12 +5,13 @@ description: "判断某个 provider 线格式字段是否合法、该不该发�
 
 # 供应商 SDK 对照（provider-sdk-parity）
 
-## 基线版本（2026-11-24 更新）
+## 基线版本（2026-11-28 更新）
 
 | 包 | `.refs/` 目录 | 版本 | tag | commit |
 | --- | --- | --- | --- | --- |
-| `@anthropic-ai/sdk` | `anthropic-sdk-typescript` | **1.13.0** | `sdk-v1.13.0` | `a58021f8` |
-| `openai` | `openai-node` | **7.63.0** | `v7.63.0` | `7baf8c73` |
+| `@anthropic-ai/sdk` | `anthropic-sdk-typescript` | **1.14.0** | `sdk-v1.14.0` | `554d74b2` |
+| `openai` | `openai-node` | **7.65.0** | `v7.65.0` | `3ee4d75b` |
+| `@google/genai` | `js-genai` | **3.6.1** | `v3.6.1` | `719dffc91` |
 
 参照物（不是我们的对照实现）：Devin.app 自带 **`@anthropic-ai/sdk 0.82.0`**，**没有** `openai`。
 
@@ -101,6 +102,13 @@ node --test test/sdk-contract.test.cjs     # 判据：pass 全绿且 skipped 0
 - **Anthropic 1.3.0 → 1.10.0**：新增细分计费/限额错误 `linked_organization_spend_limit_reached`（402）、`contract_spend_limit_reached` / `enforced_spend_limit_reached` / `ramp_limit_exceeded`（429）。稳定 Messages 的停止原因、effort、工具选择与签名仍通过契约测试，不改发包；不记录原始错误正文。
 
 **兼容接口实现边界**：Responses 仅在完成链路收到有效的总缓存写入计数时附加到监控记录；缺报/无效不置零，不解析 TTL 分桶，不改总量、面板汇总或 ACP。Anthropic 仅在 HTTP 429 且收到明确的 `error.details.error_code` 时区分硬上限和 ramp，其余保留旧判断。官方 SDK 类型和合成场景不是任一兼容供应商的能力证明；未发真实请求。
+
+## 2026-11-28 同步：值得跟进的变化
+
+- **Anthropic 1.13.0 → 1.14.0**：`src/resources/messages/messages.ts` **零差异**（`StopReason`、`output_config.effort`、`ToolChoice`、`ThinkingBlockParam` 全未动），契约测试 10/10、`skipped 0`。改动集中在合规审查与 Google Cloud 数据控制等新资源面，不在我们发送面。
+- **OpenAI 7.63.0 → 7.65.0**：`shared.ts` 仅新增 4 个 healthcare 模型 ID（`gpt-6-astra-healthcare`、`gpt-6.1-sol-healthcare`、`gpt-6.2-astra-healthcare`、`gpt-6.2-sol-healthcare`），`ReasoningEffort` 仍为 `none|minimal|low|medium|high|xhigh|max|null`；`responses.ts` 只加文档注释与**响应侧**字段（`safety_identifier`、compaction 的 `service_tier`），请求侧无新增。发送面零动作，`safety_identifier` 已在本卷「刻意不发」表内，结论不变。
+- **WindsurfAPI `v3.2.11` → `v4.0.2`**（外部实现，非 SDK 契约）：字段号锚点文件 `src/devin-connect-catalog.js` 自 `b00b3b9` 起仍零差异、`F_*` 仍 14 处，见 `acp-protocol-fields-forensics.md`。v4.x 主要是控制面板与发布整理，仅作行为旁证。
+- **新增 `@google/genai 3.6.1`（`.refs/js-genai`）**：目前**没有**契约测试消费它，仅作原生 `generateContent` 字段的只读参照。只有当真的新增第 4 条 `gemini` 线格式时才需要把它纳入 `sdk-contract` 类断言；走 OpenAI 兼容面则不需要。
 
 ## 2026-11-24 同步：值得跟进的变化
 

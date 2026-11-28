@@ -49,7 +49,7 @@ Devin 安装器重写安装副本的 `package.json`（tab 缩进 + 追加 `__met
 
 ### SDK 契约测试史
 
-`test/sdk-contract.test.cjs` 2026-10-16 加；同日扩展四条 Responses 契约，四条均已变异验证（逐个改坏 `.refs` 对应行 → 恰好该条失败 → 逐字节还原），基线 `skipped 0`。`.refs` 基线（2026-11-24 更新）：`@anthropic-ai/sdk 1.13.0`（tag `sdk-v1.13.0`）、`openai 7.63.0`（tag `v7.63.0`）。
+`test/sdk-contract.test.cjs` 2026-10-16 加；同日扩展四条 Responses 契约，四条均已变异验证（逐个改坏 `.refs` 对应行 → 恰好该条失败 → 逐字节还原），基线 `skipped 0`。`.refs` 基线（2026-11-28 更新）：`@anthropic-ai/sdk 1.14.0`（tag `sdk-v1.14.0`）、`openai 7.65.0`（tag `v7.65.0`）、`@google/genai 3.6.1`（tag `v3.6.1`，仅参照、无契约测试消费）。
 
 ### 变异法实测（2026-10-16，3/3 命中）
 

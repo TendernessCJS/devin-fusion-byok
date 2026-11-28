@@ -74,6 +74,8 @@ tail -c +<偏移> <bundle> | head -c 600
 
 **2026-11-19 复核**：最新稳定 tag 仍是 `v3.141.592661`，本地保持该 tag；`origin/master` 领先 10 个提交，仅文档、发布工作流与资源图变化，目录锚点文件无差异。
 
+**2026-11-28 复核（`v3.2.11` → `v4.0.2`）**：`git -C .refs/WindsurfAPI diff b00b3b9..v4.0.2 -- src/devin-connect-catalog.js` 仍为空，`F_*` 仍 14 处（7 个常量）。v4.x 主要是控制面板与发布流程整理，字段号表结论不受影响。
+
 | 字段 | 我们（`src/catalog/codec.cjs`） | 对方 |
 | --- | --- | --- |
 | `#1` label | `s(1, config.label)` | `F_LABEL = 1` |
