@@ -97,3 +97,152 @@ test('a repeated finish returns the cached result and emits no more frames', asy
   assert.equal(second, first);
   assert.equal(frames.length, size);
 });
+
+const MiB = 1024 * 1024;
+const bigArgs = bytes => '{"x":"' + 'a'.repeat(bytes - 8) + '"}';
+const ARGS_16M = bigArgs(16 * MiB);
+const chatToolDelta = (argumentsDelta, index = 0) => ({ type: 'message',
+  data: { choices: [{ index: 0, delta: { tool_calls: [{ index, id: 'c' + index, function: { name: 'x', arguments: argumentsDelta } }] } }] } });
+const chatTerminal = { type: 'message', data: { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] } };
+const oversize = async (promise, detail) => assert.rejects(promise,
+  error => error.code === 'upstream_invalid_tool' && error.detail === detail,
+  `expected upstream_invalid_tool/${detail}`);
+
+test('exactly 16 MiB of arguments succeeds, one byte more is refused', async () => {
+  const { emit } = collector();
+  const stream = createStreamProcessor({ id, uid, chat: true, emit, declaredTools: new Set(['x']) });
+  assert.equal(Buffer.byteLength(ARGS_16M), 16 * MiB);
+  await stream.event(chatToolDelta(ARGS_16M));
+  await stream.event(chatTerminal);
+  const done = await stream.finish();
+  assert.deepEqual(done.toolNames, ['x']);
+
+  const over = createStreamProcessor({ id, uid, chat: true, emit: async () => {}, declaredTools: new Set(['x']) });
+  await oversize(over.event(chatToolDelta('{"x":"' + 'a'.repeat(16 * MiB - 8 + 1) + '"}')), 'arguments-too-large');
+});
+
+test('the budget is cumulative across frames of one call', async () => {
+  const stream = createStreamProcessor({ id, uid, chat: true, emit: async () => {}, declaredTools: new Set(['x']) });
+  const half = 'a'.repeat(8 * MiB);
+  await stream.event(chatToolDelta('{"x":"' + half));
+  await oversize(stream.event(chatToolDelta(half + 'aa')), 'arguments-too-large');
+});
+
+test('multi-byte UTF-8 is measured in bytes, not characters', async () => {
+  const stream = createStreamProcessor({ id, uid, chat: true, emit: async () => {}, declaredTools: new Set(['x']) });
+  const wide = '{"x":"' + '界'.repeat(6 * MiB) + '"}';
+  assert.ok(wide.length < 16 * MiB, 'character count stays under the limit');
+  assert.ok(Buffer.byteLength(wide) > 16 * MiB, 'byte count exceeds it');
+  await oversize(stream.event(chatToolDelta(wide)), 'arguments-too-large');
+
+  const pair = createStreamProcessor({ id, uid, chat: true, emit: async () => {}, declaredTools: new Set(['x']) });
+  await pair.event(chatToolDelta('{"x":"' + 'a'.repeat(16 * MiB - 12)));
+  await pair.event(chatToolDelta('\ud83d'));
+  await pair.event(chatToolDelta('\ude00'));
+  await pair.event(chatToolDelta('"}'));
+  await pair.event(chatTerminal);
+  const joined = await pair.finish();
+  assert.deepEqual(joined.toolNames, ['x'], 'a surrogate pair split across deltas measures as its joined bytes');
+});
+
+test('four 16 MiB calls reach exactly 64 MiB, a fifth byte is refused', async () => {
+  const stream = createStreamProcessor({ id, uid, chat: true, emit: async () => {}, declaredTools: new Set(['x']) });
+  for (const index of [0, 1, 2, 3]) await stream.event(chatToolDelta(ARGS_16M, index));
+  await oversize(stream.event(chatToolDelta('{', 4)), 'arguments-total-too-large');
+});
+
+test('a done echoing the accumulated delta is not double-counted', async () => {
+  const stream = createStreamProcessor({ id, uid, chat: false, emit: async () => {}, declaredTools: new Set(['x']) });
+  for (const index of [0, 1]) {
+    await stream.event({ type: 'response.output_item.added', data: { output_index: index,
+      item: { type: 'function_call', id: 'fc' + index, call_id: 'c' + index, name: 'x' } } });
+    await stream.event({ type: 'response.function_call_arguments.delta', data: { output_index: index, item_id: 'fc' + index, delta: ARGS_16M } });
+    await stream.event({ type: 'response.function_call_arguments.done', data: { output_index: index, item_id: 'fc' + index, arguments: ARGS_16M } });
+  }
+  await stream.event({ type: 'response.output_item.added', data: { output_index: 2,
+    item: { type: 'function_call', id: 'fc2', call_id: 'c2', name: 'x' } } });
+  await stream.event({ type: 'response.function_call_arguments.delta', data: { output_index: 2, item_id: 'fc2', delta: ARGS_16M } });
+});
+
+test('a shorter replacement snapshot releases the total budget', async () => {
+  const stream = createStreamProcessor({ id, uid, chat: false, emit: async () => {}, declaredTools: new Set(['x']) });
+  for (const index of [0, 1, 2, 3]) {
+    await stream.event({ type: 'response.output_item.added', data: { output_index: index,
+      item: { type: 'function_call', id: 'fc' + index, call_id: 'c' + index, name: 'x' } } });
+    await stream.event({ type: 'response.function_call_arguments.done', data: { output_index: index, item_id: 'fc' + index, arguments: ARGS_16M } });
+  }
+  const small = bigArgs(1 * MiB);
+  await stream.event({ type: 'response.function_call_arguments.done', data: { output_index: 3, item_id: 'fc3', arguments: small } });
+  await stream.event({ type: 'response.output_item.added', data: { output_index: 4,
+    item: { type: 'function_call', id: 'fc4', call_id: 'c4', name: 'x' } } });
+  await stream.event({ type: 'response.function_call_arguments.done', data: { output_index: 4, item_id: 'fc4', arguments: bigArgs(15 * MiB) } });
+});
+
+test('snapshots cannot bypass the limit: item.done and terminal full output', async () => {
+  const over = bigArgs(16 * MiB + 8);
+  {
+    const stream = createStreamProcessor({ id, uid, chat: false, emit: async () => {}, declaredTools: new Set(['x']) });
+    await oversize(stream.event({ type: 'response.output_item.done', data: { output_index: 0,
+      item: { type: 'function_call', id: 'fc0', call_id: 'c0', name: 'x', arguments: over } } }), 'arguments-too-large');
+  }
+  {
+    const stream = createStreamProcessor({ id, uid, chat: false, emit: async () => {}, declaredTools: new Set(['x']) });
+    await oversize(stream.event({ type: 'response.completed', data: { response: { status: 'completed',
+      output: [{ type: 'function_call', id: 'fc0', call_id: 'c0', name: 'x', arguments: over }] } } }), 'arguments-too-large');
+  }
+  {
+    const stream = createStreamProcessor({ id, uid, chat: false, emit: async () => {}, declaredTools: new Set(['x']) });
+    await oversize(stream.event({ type: 'response.incomplete', data: { response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' },
+      output: [{ type: 'function_call', id: 'fc0', call_id: 'c0', name: 'x', arguments: over }] } } }), 'arguments-too-large');
+  }
+  {
+    const stream = createStreamProcessor({ id, uid, chat: false, emit: async () => {}, declaredTools: new Set(['x']) });
+    await oversize(stream.event({ type: 'response.output_item.added', data: { output_index: 0,
+      item: { type: 'function_call', id: 'fc0', call_id: 'c0', name: 'x', arguments: over } } }), 'arguments-too-large');
+  }
+});
+
+test('custom tool input and the legacy function_call lane are covered', async () => {
+  const over = bigArgs(16 * MiB + 8);
+  {
+    const stream = createStreamProcessor({ id, uid, chat: false, emit: async () => {}, declaredTools: new Set(['x']) });
+    await oversize(stream.event({ type: 'response.custom_tool_call_input.done', data: { output_index: 0, item_id: 'ct0', input: over } }), 'arguments-too-large');
+  }
+  {
+    const stream = createStreamProcessor({ id, uid, chat: false, emit: async () => {}, declaredTools: new Set(['x']) });
+    await stream.event({ type: 'response.output_item.added', data: { output_index: 0,
+      item: { type: 'custom_tool_call', id: 'ct0', call_id: 'c0', name: 'x' } } });
+    await oversize(stream.event({ type: 'response.custom_tool_call_input.delta', data: { output_index: 0, item_id: 'ct0', delta: over } }), 'arguments-too-large');
+  }
+  {
+    const stream = createStreamProcessor({ id, uid, chat: true, emit: async () => {}, declaredTools: new Set(['x']) });
+    await oversize(stream.event({ type: 'message', data: { choices: [{ index: 0,
+      delta: { function_call: { name: 'x', arguments: over } } }] } }), 'arguments-too-large');
+  }
+});
+
+test('a refused append leaves the call and the ledger untouched', async () => {
+  const { emit, frames } = collector();
+  const stream = createStreamProcessor({ id, uid, chat: false, emit, declaredTools: new Set(['x']) });
+  await stream.event({ type: 'response.output_item.added', data: { output_index: 0,
+    item: { type: 'function_call', id: 'fc0', call_id: 'c0', name: 'x' } } });
+  await stream.event({ type: 'response.function_call_arguments.delta', data: { output_index: 0, item_id: 'fc0', delta: ARGS_16M } });
+  await oversize(stream.event({ type: 'response.function_call_arguments.delta', data: { output_index: 0, item_id: 'fc0', delta: 'x' } }), 'arguments-too-large');
+  await stream.event({ type: 'response.function_call_arguments.done', data: { output_index: 0, item_id: 'fc0', arguments: ARGS_16M } });
+  await stream.event({ type: 'response.completed', data: { response: { status: 'completed' } } });
+  const done = await stream.finish();
+  assert.deepEqual(done.toolNames, ['x'], 'a legal done and the finish still succeed after the refusal');
+  const tools = fields(frames[0], 6).map(field => ({ name: str(field.value, 2), args: str(field.value, 3) }));
+  assert.equal(tools[0].args, ARGS_16M, 'the arguments carry neither the refused byte nor corruption');
+});
+
+test('normal-size tool calls keep their exact prior accounting semantics', async () => {
+  const { emit, frames } = collector();
+  const stream = createStreamProcessor({ id, uid, chat: true, emit, declaredTools: new Set(['x']) });
+  await stream.event(chatToolDelta('{"cmd":"ls"}'));
+  await stream.event(chatTerminal);
+  const done = await stream.finish();
+  assert.deepEqual(done.toolNames, ['x']);
+  const tools = fields(frames[0], 6).map(field => ({ name: str(field.value, 2), args: str(field.value, 3) }));
+  assert.deepEqual(tools, [{ name: 'x', args: '{"cmd":"ls"}' }]);
+});

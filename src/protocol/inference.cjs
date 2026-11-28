@@ -171,15 +171,20 @@ async function serveChat({ request, route, provider, res, signal, log = () => {}
       ...providerHeaders(url, request),
       ...(anthropic ? anthropicHeaders(provider.apiKey) : provider.apiKey ? { authorization: `Bearer ${provider.apiKey}` } : {})
     };
-    const send = payload => {
+    const send = async payload => {
       armTimer(firstResponseLimit, 'upstream_timeout');
-      return fetch(url, {
-        redirect: 'error',
-        method: 'POST',
-        headers,
-        body: JSON.stringify(payload),
-        signal: upstreamController.signal
-      });
+      try {
+        return await fetch(url, {
+          redirect: 'error',
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+          signal: upstreamController.signal
+        });
+      } catch (error) {
+        clearTimer();
+        throw error;
+      }
     };
     const RETRYABLE_CODES = new Set(['UND_ERR_SOCKET', 'ECONNRESET', 'EPIPE', 'UND_ERR_CONNECT_TIMEOUT']);
     const connectFailure = err => RETRYABLE_CODES.has(err?.cause?.code || err?.code);

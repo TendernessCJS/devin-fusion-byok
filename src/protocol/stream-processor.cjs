@@ -3,6 +3,9 @@ const { textChunk, thinkingChunk, signatureChunk, redactedThinkingChunk, toolChu
 const { STATE_PREFIX, MAX_STATE_BYTES, validStateItem } = require('./state-envelope.cjs');
 const { usageSnapshot, providerErrorCode } = require('./provider-events.cjs');
 
+const MAX_TOOL_ARGUMENT_BYTES = 16 * 1024 * 1024;
+const MAX_TOTAL_TOOL_ARGUMENT_BYTES = 64 * 1024 * 1024;
+
 function createStreamProcessor({ id, uid, chat, emit, scope = null, onSkip = () => {}, onStateSize = () => {}, onDiag = () => {}, declaredTools = null }) {
   const calls = new Map();
   const itemIndexes = new Map();
@@ -25,8 +28,45 @@ function createStreamProcessor({ id, uid, chat, emit, scope = null, onSkip = () 
       throw err;
     }
     if (itemId) itemIndexes.set(itemId, key);
-    if (!calls.has(key)) calls.set(key, { id: '', name: '', arguments: '', complete: undefined });
+    if (!calls.has(key)) calls.set(key, { id: '', name: '', arguments: '', complete: undefined, argumentsBytes: 0, completeBytes: 0 });
     return calls.get(key);
+  };
+  let totalArgumentBytes = 0;
+  const occupancy = call => Math.max(call.argumentsBytes, call.completeBytes);
+  const guardArgumentBytes = (call, field, nextBytes) => {
+    if (nextBytes > MAX_TOOL_ARGUMENT_BYTES) {
+      const err = new Error('Tool call arguments too large');
+      err.code = 'upstream_invalid_tool';
+      err.detail = 'arguments-too-large';
+      throw err;
+    }
+    const nextOccupancy = Math.max(
+      field === 'arguments' ? nextBytes : call.argumentsBytes,
+      field === 'complete' ? nextBytes : call.completeBytes);
+    const nextTotal = totalArgumentBytes - occupancy(call) + nextOccupancy;
+    if (nextTotal > MAX_TOTAL_TOOL_ARGUMENT_BYTES) {
+      const err = new Error('Tool call arguments total too large');
+      err.code = 'upstream_invalid_tool';
+      err.detail = 'arguments-total-too-large';
+      throw err;
+    }
+    totalArgumentBytes = nextTotal;
+  };
+  const appendArguments = (call, value) => {
+    if (typeof value !== 'string') value = String(value);
+    let nextBytes = call.argumentsBytes + Buffer.byteLength(value);
+    const lastUnit = call.arguments.charCodeAt(call.arguments.length - 1);
+    const firstUnit = value.charCodeAt(0);
+    if (lastUnit >= 0xD800 && lastUnit <= 0xDBFF && firstUnit >= 0xDC00 && firstUnit <= 0xDFFF) nextBytes -= 2;
+    guardArgumentBytes(call, 'arguments', nextBytes);
+    call.arguments += value;
+    call.argumentsBytes = nextBytes;
+  };
+  const snapshotArguments = (call, field, value) => {
+    const nextBytes = typeof value === 'string' ? Buffer.byteLength(value) : 0;
+    guardArgumentBytes(call, field, nextBytes);
+    call[field] = value;
+    call[field === 'arguments' ? 'argumentsBytes' : 'completeBytes'] = nextBytes;
   };
   const setName = (call, name) => {
     if (!name) return;
@@ -54,8 +94,8 @@ function createStreamProcessor({ id, uid, chat, emit, scope = null, onSkip = () 
       if (value.name) call.name = value.name;
       const payload = value.type === 'custom_tool_call' ? value.input : value.arguments;
       if (typeof payload === 'string' && (done || payload)) {
-        if (done) call.complete = payload;
-        else call.arguments = payload;
+        if (done) snapshotArguments(call, 'complete', payload);
+        else snapshotArguments(call, 'arguments', payload);
       }
     } else if (done && value.type === 'message') {
       for (const [contentIndex, part] of (value.content || []).entries()) {
@@ -103,13 +143,13 @@ function createStreamProcessor({ id, uid, chat, emit, scope = null, onSkip = () 
             const call = getCall('function_call');
             call.id = call.id || `${id}:0`;
             if (delta.function_call.name) setName(call, delta.function_call.name);
-            if (typeof delta.function_call.arguments === 'string') call.arguments += delta.function_call.arguments;
+            if (typeof delta.function_call.arguments === 'string') appendArguments(call, delta.function_call.arguments);
           }
           for (const tool of delta.tool_calls || []) {
             const call = getCall(tool.index ?? 0);
             if (tool.id && !call.id) call.id = tool.id;
             if (tool.function?.name) setName(call, tool.function.name);
-            if (typeof tool.function?.arguments === 'string') call.arguments += tool.function.arguments;
+            if (typeof tool.function?.arguments === 'string') appendArguments(call, tool.function.arguments);
           }
           if (choice.finish_reason) {
             terminal = true;
@@ -122,11 +162,11 @@ function createStreamProcessor({ id, uid, chat, emit, scope = null, onSkip = () 
       switch (event.type) {
         case 'response.output_item.added': await item(data.item, data.output_index, false); break;
         case 'response.output_item.done': await item(data.item, data.output_index, true); break;
-        case 'response.function_call_arguments.delta': getCall(data.output_index, data.item_id).arguments += data.delta || ''; break;
-        case 'response.function_call_arguments.done': getCall(data.output_index, data.item_id).complete = data.arguments; break;
+        case 'response.function_call_arguments.delta': appendArguments(getCall(data.output_index, data.item_id), data.delta || ''); break;
+        case 'response.function_call_arguments.done': snapshotArguments(getCall(data.output_index, data.item_id), 'complete', data.arguments); break;
         // Custom tool calls carry raw-string input, not JSON arguments.
-        case 'response.custom_tool_call_input.delta': { const call = getCall(data.output_index, data.item_id); call.custom = true; call.arguments += data.delta || ''; break; }
-        case 'response.custom_tool_call_input.done': { const call = getCall(data.output_index, data.item_id); call.custom = true; call.complete = data.input; break; }
+        case 'response.custom_tool_call_input.delta': { const call = getCall(data.output_index, data.item_id); call.custom = true; appendArguments(call, data.delta || ''); break; }
+        case 'response.custom_tool_call_input.done': { const call = getCall(data.output_index, data.item_id); call.custom = true; snapshotArguments(call, 'complete', data.input); break; }
         case 'response.output_text.delta': await text(`${data.output_index ?? 0}:${data.content_index ?? 0}`, data.delta); break;
         case 'response.output_text.done': await text(`${data.output_index ?? 0}:${data.content_index ?? 0}`, data.text, true); break;
         case 'response.reasoning.delta':
@@ -229,4 +269,4 @@ function createStreamProcessor({ id, uid, chat, emit, scope = null, onSkip = () 
   };
 }
 
-module.exports = { createStreamProcessor };
+module.exports = { createStreamProcessor, MAX_TOOL_ARGUMENT_BYTES, MAX_TOTAL_TOOL_ARGUMENT_BYTES };

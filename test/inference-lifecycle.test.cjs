@@ -105,6 +105,35 @@ test('final 400 diagnostics retain the send deadline and client cancellation', {
   });
 });
 
+test('a connect retry survives the first-response budget of the failed attempt', { timeout: 5000 }, async t => {
+  const realFetch = global.fetch;
+  const fetches = [];
+  global.fetch = () => {
+    fetches.push(fetches.length + 1);
+    if (fetches.length === 1) {
+      const err = new Error('socket hang up');
+      err.cause = { code: 'ECONNRESET' };
+      return Promise.reject(err);
+    }
+    return Promise.resolve(new Response(SSE, { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+  };
+  const res = new FakeRes(), metrics = [], logs = [];
+  try {
+    const result = await serveChat({ request: request(), route: { model: 'm', uid: 'u' },
+      provider: { baseUrl: 'https://fake.invalid/v1', apiKey: 'k', apiFormat: 'openai-responses' },
+      res, signal: null, log: event => logs.push(event), timeouts: { firstResponseMs: 100, retryPauseMs: 300, retryDeadlineMs: 2000 },
+      onMetrics: value => metrics.push(value) });
+    assert.equal(fetches.length, 2, 'the retried send happens');
+    assert.equal(result.error, undefined, `the retried send succeeds: ${result.code}`);
+    assert.equal(result.status, 200);
+    assert.equal(logs.filter(event => event.event === 'upstream-retry-recovered').length, 1);
+    assert.equal(logs.find(event => event.event === 'chat-error'), undefined);
+  } finally {
+    global.fetch = realFetch;
+  }
+  assert.equal(global.fetch, realFetch, 'the fetch stub is restored');
+});
+
 test('error-frame drain failures settle as client cancellation', { timeout: 5000 }, async t => {
   for (const upstreamError of ['http', 'incomplete']) for (const mode of ['timeout', 'close', 'abort']) {
     await t.test(`${upstreamError}/${mode}`, async t => {

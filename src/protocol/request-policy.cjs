@@ -82,8 +82,7 @@ async function openUpstream({ body, chat, anthropic, provider, model, cacheBreak
         upstream = await send(body);
         if (upstream.ok) {
           record({ event: 'provider-degraded', model, reason: 'thinking-disabled' });
-        } else {
-          await readDetail(upstream);
+        } else if (upstream.status === 400 && /tool_choice|thinking/i.test(await readDetail(upstream))) {
           body = degradeChoice(body);
           upstream = await send(body);
           record({ event: 'provider-degraded', model, reason: 'tool-choice' });

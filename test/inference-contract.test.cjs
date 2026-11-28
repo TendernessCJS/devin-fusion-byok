@@ -408,6 +408,104 @@ test('budget: anthropic forced choice sends at most three times', { timeout: 500
   assert.equal(result.error, undefined);
 });
 
+test('budget: an oversize tool call fails closed with a fixed detail and no tool chunk', { timeout: 10000 }, async t => {
+  let socketClosed; const closed = new Promise(resolve => { socketClosed = resolve; });
+  const big = 'a'.repeat(16 * 1024 * 1024 + 1);
+  const { received, result, logs, metrics, out } = await run(t, {
+    format: 'openai-responses',
+    handler: ({ up }) => {
+      up.on('close', socketClosed);
+      up.writeHead(200, { 'content-type': 'text/event-stream' });
+      up.write(data({ type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', id: 'fc1', call_id: 'c1', name: 'shell' } }));
+      up.write(data({ type: 'response.function_call_arguments.delta', output_index: 0, item_id: 'fc1', delta: big }));
+    }
+  });
+  assert.equal(received.length, 1, 'no resend');
+  assert.equal(result.error, true);
+  assert.equal(result.code, 'upstream_invalid_tool');
+  assert.equal(logs.find(event => event.event === 'chat-error')?.detail, 'arguments-too-large');
+  assert.deepEqual(out.tools, [], 'no tool chunk reaches the client');
+  assert.equal(out.text, 'Provider response format is invalid.');
+  assert.equal(out.stop, 13);
+  assert.equal(metrics.length, 1, 'metrics settle exactly once');
+  assert.equal(metrics[0].status, 'error');
+  assert.equal(metrics[0].code, 'upstream_invalid_tool');
+  await closed;
+  assert.equal(JSON.stringify(logs).includes('a'.repeat(64)), false, 'argument bytes never reach the log');
+});
+
+test('budget: anthropic forced-choice second failure stops at two sends', { timeout: 5000 }, async t => {
+  for (const [label, status, expectCode, expectText] of [
+    ['401', 401, 'upstream_http', 'Provider returned HTTP 401.'],
+    ['402', 402, 'upstream_quota', 'Provider account has insufficient balance.'],
+    ['429', 429, 'upstream_http', 'Provider returned HTTP 429.'],
+    ['unrelated 400', 400, 'upstream_http', 'Provider returned HTTP 400.'],
+  ]) await t.test(label, async t => {
+    const request = baseRequest();
+    request.toolChoice = { name: 'shell' };
+    const { received, result, logs, out } = await run(t, {
+      format: 'anthropic', request,
+      handler: ({ attempt, up }) => {
+        if (attempt === 1) return json400(up, 'thinking mode does not support this tool_choice');
+        const message = status === 400 ? 'context length exceeded' : 'second failure';
+        up.writeHead(status, { 'content-type': 'application/json' });
+        up.end(JSON.stringify({ error: { message } }));
+      }
+    });
+    assert.equal(received.length, 2, 'no blind third send');
+    assert.deepEqual(received[1].thinking, { type: 'disabled' }, 'the second send is the thinking-disabled retry');
+    assert.equal(result.error, true);
+    assert.equal(result.code, expectCode);
+    assert.equal(out.text, expectText, 'the fixed client-facing text of the second failure');
+    assert.equal(logs.filter(event => event.event === 'provider-degraded').length, 0, 'the forced choice is never degraded');
+    assert.equal(received.every(body => body.tool_choice?.type !== 'auto'), true, 'tool_choice never degraded to auto');
+  });
+});
+
+test('budget: anthropic forced-choice 402 settles without waiting for the body', { timeout: 5000 }, async t => {
+  const request = baseRequest();
+  request.toolChoice = { name: 'shell' };
+  let socketClosed; const closed = new Promise(resolve => { socketClosed = resolve; });
+  const started = Date.now();
+  const { received, result, logs } = await run(t, {
+    format: 'anthropic', request, timeouts: { firstResponseMs: 3000 },
+    handler: ({ attempt, up }) => {
+      if (attempt === 1) return json400(up, 'thinking mode does not support this tool_choice');
+      up.on('close', socketClosed);
+      up.writeHead(402, { 'content-type': 'application/json' });
+      up.write('{"error":{"message":"insufficient');
+    }
+  });
+  assert.equal(received.length, 2);
+  assert.equal(result.error, true);
+  assert.equal(result.code, 'upstream_quota', '402 classifies on the status alone');
+  assert.ok(Date.now() - started < 2000, `settles without waiting out the send deadline: ${Date.now() - started}ms`);
+  await closed;
+  assert.equal(logs.filter(event => event.event === 'provider-degraded').length, 0);
+});
+
+test('budget: anthropic second 400 naming tool_choice or thinking still completes the chain', { timeout: 5000 }, async t => {
+  for (const message of ['tool_choice is still refused', 'thinking configuration rejected']) await t.test(message, async t => {
+    const request = baseRequest();
+    request.toolChoice = { name: 'shell' };
+    const { received, result, logs } = await run(t, {
+      format: 'anthropic', request,
+      handler: ({ attempt, up }) => {
+        if (attempt === 1) return json400(up, 'thinking mode does not support this tool_choice');
+        if (attempt === 2) return json400(up, message);
+        up.writeHead(200, { 'content-type': 'text/event-stream' });
+        up.end([A_START, A_TEXT('hi'), A_REASON('end_turn'), A_STOP].join(''));
+      }
+    });
+    assert.equal(received.length, 3, 'a second refusal naming the chain fields still degrades');
+    assert.deepEqual(received[2].tool_choice, { type: 'auto' });
+    assert.equal(received[2].thinking, undefined, 'the injected thinking flag is stripped on the degrade');
+    assert.equal(logs.filter(event => event.event === 'provider-degraded').length, 1);
+    assert.equal(logs.find(event => event.event === 'provider-degraded').reason, 'tool-choice');
+    assert.equal(result.error, undefined);
+  });
+});
+
 test('budget: a first-header timeout sends once', { timeout: 5000 }, async t => {
   const { received, result, logs } = await run(t, {
     format: 'openai-responses', timeouts: { firstResponseMs: 150 },
