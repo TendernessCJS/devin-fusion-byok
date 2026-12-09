@@ -47,7 +47,9 @@ description: REA 原生面与 JS 语义图的能力边界与预算实测——�
   不得当基线，更不得当「不存在某调用」的证明。只指向 `dist` 目录时只出 9 节点 partial 图（无 app 结构），同样不可用。
 - 根 digest 两次一致（`4d07c15a…f9f2c`）；`source_paths` 只选 1 个文件时目录摘要 `examined 2 / total 7`。
 
-⇒ 证据只能停在**字节级静态观察**（`grep -abo` 取偏移 + `dd` 读窗口）。
+⇒ 上表中的大范围或预算不足输入，证据只能停在**字节级静态观察**（`grep -abo` 取偏移 + `dd` 读窗口）。
+
+**3.16.11 ACP bundle 的可行配方（新实测）**：`analyze_javascript_application` 只接受目录或 `.asar`，单文件要先拷进临时目录；6.9 MB 的 ACP bundle 在默认 `max_heap_mb: 1024` 下 OOM，`max_heap_mb: 6144` 可完成（1,712,358 AST 节点、961 模块、`parse_failures: 0`）。结果超过 MCP stdio 10 MiB 预算时必须立即 `export_evidence_bundle` 落地，再在本地解析导出包；不要把「超时/内存失败」误当目标符号不存在。
 
 **取证纪律**：超时/中断会留 `error.details.partial_observation`（`kind:"retained-evidence"` + `evidence_id`），但它只在
 **同一 MCP 会话内**有效——进程一退就取不到（2026-10-28 三次超时的 id 全部作废）。要留住部分证据必须**在同一次会话里**

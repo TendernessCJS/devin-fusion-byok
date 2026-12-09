@@ -143,7 +143,10 @@ function loadModelCatalogMapper(root) {
   }
   // The enum maps sit behind a lazy initializer (rolldown pattern); the export
   // record is lazy too: `mapModelCatalog: () => C` — one call unwraps each.
-  const init = required(body.match(/function (\w+)\(\)\{return\(\1=\w+\(\(\(\)=>\{\w+\(\),T=\{/), 'mapper enum initializer');
+  // The assigned enum-table variable is a minified artifact and must be
+  // captured by shape: 3.16.11 replaces `T` with `E` and reuses `T` for
+  // `mapModelCatalogBilling`.
+  const init = required(body.match(/function ([\w$]+)\(\)\{return\(\1=[\w$]+\(\(\(\)=>\{[\w$]+\(\),[\w$]+=\{/), 'mapper enum initializer');
   const record = required(body.match(/var (\w+)=\w+\(\{mapModelCatalog:\(\)=>/), 'mapper export record');
   return vm.runInNewContext(`${body};${init[1]}();${record[1]}`, context).mapModelCatalog();
 }

@@ -12,12 +12,14 @@ description: "改原生目录观测与缓存、CLI 缓存原地重写、代际�
   `nativeUid` 解析不到，**不得**断言「已从模型目录移除」——要按 `nativeCatalogStatus` 区分「尚未同步」（`loading`，面板为 muted 文案「正在同步官方模型…」，
   判定依据为**内存与缓存都没有可用观测**）与「目录就绪但模型确实不在」（真警告）。BYOK 供应商引用写在配置里，解析不到就是真的不可用，不算 `loading`。
   完整取值只有五个：`loading`（初始态，`extension.cjs` 的 `shared` 初值）/`ready`/`empty`/`unsupported`/`unavailable`，**没有 `pending`**（那是 `auto-continue` 的状态名，勿混）。
-- **读失败不是空目录**：宿主侧一次目录读取有四种结论，只有三种是权威的——`ready`（读到 N 条）、`empty`（后端明确回答「现在是空」）、
-  `unsupported`（旧协议的 `nativeModelsProtocol !== 1`）由 `readNativeModels` 返回；`unavailable`（连接失败/身份校验失败/超时/载荷非法）由 `catalog-sync` 的
-  catch 合成（`syncPending` 闭包内的 catch），**它不是目录结论**。`refreshNativeModels` 必须在
-  `clear()` 之前拦它：视图非空时**保留已发布条目**、只把 `nativeCatalogStatus` 置为 `unavailable`，并走一次 `commit({ bumpRevision: false })`（面板要看到
-  「无法连接插件本地服务」，但视图没变就不该推进 revision），同时打 `native-refresh-retained`。否则后端换进程间隙会把已发布条目清成 0（实测数字见 forensics 卷）。**`empty` 必须继续清空**——陈旧条目清理依赖它，一起保护掉会让陈旧条目永久留存。冷启动不受此保护（首帧视图本来就空，无可保留）；
-  也不要为此让宿主去读 `native-cache.json`，那会造出第二个 cache 读者。
+- **读失败不是空目录，空目录也不再是权威结论**：宿主侧一次目录读取的权威判据只有一个——`status === 'ready' && models.length > 0`。
+  `empty` 与 `unsupported`（旧协议的 `nativeModelsProtocol !== 1`）只是**可观测状态，不是完备性证明**（2026-12-04 复核：v1 协议下后端无法区分「真空」与「还没同步完」，把 empty 当权威会在冷启动窗口清掉已发布视图）；`unavailable`（连接失败/身份校验失败/超时/载荷非法）由 `catalog-sync` 的
+  catch 合成（`syncPending` 闭包内的 catch），**它不是目录结论**。`refreshNativeModels` 对一切非权威答复都必须在
+  `clear()` 之前拦它：已有视图时**保留已发布条目**、只更新 `nativeCatalogStatus`，并走一次 `commit({ bumpRevision: false })`（面板要看到状态，
+  但视图没变就不该推进 revision），同时打 `native-refresh-retained`。陈旧条目退休只发生在权威答复（`authoritative === true`）之下，
+  由 `cache-sync` 显式判定，不再依赖 `empty` 状态字面量。冷启动不受此保护（首帧视图本来就空，无可保留）；
+  也不要为此让宿主去读 `native-cache.json`，那会造出第二个 cache 读者。`stop()` 会把权威标志复位为 false、`nativeCatalogStatus` 回 `loading`（保留模型快照供渲染），
+  重新启用必须等到新一轮权威观测才回放/退休。
 - 原生目录由空变有（或目录签名变化）→ 触发 CLI 缓存检查；**picker 刷新模块已删除**（风暴事故史见 forensics 卷）。该禁令现由 `test/architecture.test.cjs` 的守卫保证（`src/**` 不得出现 `reloadAcpConnections`）。数据正确性完全由 cli-cache 原地刷新兜底，新会话读到的是新 payload；
   **不得回退到 `devin.newConversation` 之类开会话的命令**，重新接命令前必须先在真机确认其不会断开 ACP（嫌疑叙述见 forensics 卷）；不得往
   `context.extensionPath` 里新增任何周期性/激活期写文件。
@@ -27,7 +29,7 @@ description: "改原生目录观测与缓存、CLI 缓存原地重写、代际�
 - CLI 的模型选择器是「`~/.cache/devin/cli/` 的按身份持久缓存（`user_status`/`model_configs_v<代际>`（3.14.30825 为 v7；写入按内容判定）/`team_settings` 的
   `.<digest>.bin` JSON 信封，payload 为 base64 proto）∩ 白名单」；配置改动会改普通模型 uid（digest 含
   `provider.id`/`model.id`/`effort`），缓存陈旧期普通条目整批丢失，而镜像的 `fusion-<lead>-sidekick-<side>` 条目只要两侧 uid 未变就仍能命中。
-  `src/runtime/host/cli-cache.cjs` 按「payload 含 `dfbyok` 判定我方身份、含 dfbyok 但缺当前 uid 判定陈旧」**原地重写 payload**：改写前先按
+  `src/runtime/host/cli-cache.cjs` 按「payload 含 `dfbyok` 判定我方身份、含 dfbyok 但缺当前 uid 判定陈旧」**原地重写 payload**；**churn 守卫**（2026-12-04 实测外部写入者每轮把增强 payload 改回去，`team_settings` 24 分钟内被 3s 节奏徒劳重写 473 次）：同一文件连续三次写出**相同字节**即退避 5 分钟（skip reason `churn-backoff`）；`force` 总绕过且不清计时；写出的哈希**不同**即重置计数，合法收敛不限流：改写前先按
   `CACHE_PREFIX_RPC`/`rpcFor` 映射缓存名→RPC 路径、经 `augmentCatalog` 重算，且新 payload 必须「不丢任何已出现的期望 uid 且字节有变化」才落盘（否则 `no-improvement`
   跳过——允许净缩，清陈旧也是改进）；落盘前把原始字节写到 `<file>.bak`（原子写、`0o600`；**每次重写都覆盖，只保留最近一次**，不是首次重写前的原件），envelope 的
   `version`/`identity_digest`/`fetched_at_secs` 原样保留。**绝不改名、绝不写 `.stale`**：改名/删除**不能**当刷新手段（删除与改写的实验过程见 forensics 卷）。不碰无 dfbyok 标记的其他身份文件；仅在重写到
@@ -36,7 +38,7 @@ description: "改原生目录观测与缓存、CLI 缓存原地重写、代际�
   模型缺失排障时先看缓存新鲜度，backend 注入日志（`afterOwn`）证明不了 picker 侧可见性。面板「设置 → CLI 缓存 → 刷新缓存」走同一个
   `inspectCliCaches({ force: true })`（`refreshCliCaches` 消息），只做原地重写、不引入新的刷新通道；`cliCacheStatus()` 把最近一次报告交给面板渲染，
   不要在那里触发写入。**自动检查除 uid 存在性（`missing`/`staleProbe`）外还有一条形态比对** `staleOwnEntries`：仅当
-  `ownEntriesSignature(models)` 与上次记录不同才启用，逐字节比较缓存里我们条目的 raw 与当前 emit；**同一签名只探一次**（收敛守卫，签名仅在权威检查——`retire=true`——返回后记录；loading/unavailable 的非权威探测不消费签名）——
+  `ownEntriesSignature(models)` 与上次记录不同才启用，逐字节比较缓存里我们条目的 raw 与当前 emit；**同一签名只探一次**（收敛守卫，签名仅在权威检查——`retire=true`——返回后记录；loading/unavailable/empty/unsupported 的非权威探测不消费签名）——
   逐字节判据可能永不收敛，重复探测会持续重写（量级实测见 forensics 卷）。signature 不含隐藏名单（实测缘由见 forensics 卷）。`force` 仍是手动兜底：强制模式绕过门控、
   直接比较 augment 后的字节，只有真差异才落盘。显式隐藏失效的 `hiddenNativeSignature` 机制在 `src/activation/cache-sync.cjs`，语义见 `catalog-and-picker.md`。**重写是「比对后替换」而非盲目覆盖**：落盘前重读、要求字节与所增强的那份**完全一致**，不一致就跳过（`concurrent-write`，后果与发现过程见 forensics 卷）。`.bak` 写的是**所增强的那份原始字节**（不是再次新读的、可能已属新世代的版本）。修
   emit 形态后**必须**走一次强制刷新或让配置变动触发自动重写，否则旧形态条目会一直留在缓存里。

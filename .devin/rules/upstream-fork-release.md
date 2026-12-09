@@ -35,6 +35,13 @@ git fetch upstream && git merge upstream/main
 - 发布版本 = 本 fork 上次发布的版本 patch +1；从 0.3.42 起自管，首次发布取 0.3.43。
 - **唯一不变式：相对本 fork 自己的历史版本严格递增。** `compareVersions(latest, current)` 要求严格大于，本地版本 ≥ Release 版本时不会提示更新。
 - 与 upstream 的版本号大小无关，不必刻意高于 upstream（本地 VSIX 安装是直接替换，安装更低版本不会被拒绝）。
+
+### 本地迭代：版本号冻结与覆盖安装（2026-12-04 用户定）
+
+- **没有用户明确的 bump 指令或发版指令时，`package.json` 的 `version` 保持不变**：修 bug、重新打包一律沿用当前版本，不做「顺手 patch +1」。push、tag、Release 同样只按用户指令执行。
+- 同一版本的 VSIX 可以反复**覆盖安装**到本机（`--install-extension`，必要时 `--force`）：覆盖安装会重启扩展宿主，属于本地验证的常规动作，不需要逐次请示。
+- 复验「装的是不是这份新代码」看内容比对而非版本号：`npm run verify` 的 `[installed]` 走 `compareTrees`（逐文件 sha256 对照仓库树），同版本重装也能确认是否为新构建。
+- 连续多轮本地迭代后，历史 `.vsix` 会被同名覆盖或堆积；发布前只保留目标版本，其余按用户要求清理。
 - 发布前校验格式：
 
 ```bash

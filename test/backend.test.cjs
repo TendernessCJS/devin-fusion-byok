@@ -848,6 +848,37 @@ test('native ingest is authenticated, origin-blocked, filters bad and own entrie
   assert.deepEqual(after, listed, 'rejected writes never move the stored catalog or allowlist');
 });
 
+test('a confirmed empty restricted submission resets the raw unrestricted streak', async t => {
+  const f = await fixture(t);
+  const endpoint = f.base + '/_runtime/native-models';
+  const headers = { authorization: 'Bearer ' + f.control().token, 'content-type': 'application/json' };
+  const post = payload => fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(payload) });
+  const read = async () => (await fetch(endpoint, { headers })).json();
+  assert.equal((await post({ models: [], allowedUids: ['swe-2-max'] })).status, 200);
+  assert.equal((await read()).allowedMode, 'restricted');
+
+  let observeRaw;
+  f.setForwardHook((req, options) => { observeRaw ??= options.onAllowedUids; });
+  await fetch(f.base + API + 'GetUserStatus', { method: 'POST', body: 'native' });
+  assert.equal(typeof observeRaw, 'function');
+  observeRaw({ kind: 'unrestricted' });
+  observeRaw({ kind: 'unrestricted' });
+  assert.equal((await post({ models: [], allowedUids: [] })).status, 200,
+    'the confirmed empty submission is accepted without replacing the allowlist');
+
+  observeRaw({ kind: 'unrestricted' });
+  let listed = await read();
+  assert.equal(listed.allowedMode, 'restricted', 'one post-confirmation raw sighting must not reopen the catalog');
+  assert.deepEqual(listed.allowedUids, ['swe-2-max']);
+  observeRaw({ kind: 'unrestricted' });
+  listed = await read();
+  assert.equal(listed.allowedMode, 'restricted', 'the reset streak still needs a third consecutive sighting');
+  observeRaw({ kind: 'unrestricted' });
+  listed = await read();
+  assert.equal(listed.allowedMode, 'unrestricted');
+  assert.deepEqual(listed.allowedUids, []);
+});
+
 test('close is bounded: an abandoned in-flight request hits drain-timeout and stopped still resolves', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devin-backend-drain-'));
   fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ providers: [] }));
@@ -1274,6 +1305,34 @@ test('a retriable identity failure lands in the receipt with its detail enum', a
   assert.ok(!('retriable' in receipt));
 });
 
+test('pushUpstream rejects when health and control both omit sourceId', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devin-backend-push-no-source-'));
+  fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ providers: [] }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root, port: 0 });
+  t.after(() => backend.close());
+  const { pushUpstream } = require('../src/runtime/host/upstream.cjs');
+  const control = JSON.parse(fs.readFileSync(controlFile(root), 'utf8'));
+  delete control.sourceId;
+  fs.writeFileSync(controlFile(root), JSON.stringify(control));
+  const realHealth = await (await fetch('http://127.0.0.1:' + backend.port + '/health')).json();
+  let posts = 0;
+  const missingSource = (url, init) => {
+    if (url.endsWith('/health')) {
+      const health = { ...realHealth };
+      delete health.sourceId;
+      return Promise.resolve({ ok: true, json: async () => health });
+    }
+    posts += 1;
+    return fetch(url, init);
+  };
+  const result = await pushUpstream({ root, origin: null, port: backend.port, request: missingSource });
+  assert.deepEqual({ ok: result.ok, reason: result.reason, detail: result.detail },
+    { ok: false, reason: 'identity', detail: 'source' },
+    'two missing sourceIds must never authenticate by comparing equal');
+  assert.equal(posts, 0, 'the bearer endpoint is never reached');
+});
+
 test('an already-aborted signal rejects httpFetch instead of crashing the host', async () => {
   const { httpFetch } = require('../src/runtime/host/upstream.cjs');
   const { isConnectionFailure } = require('../src/runtime/host/retry.cjs');
@@ -1345,4 +1404,30 @@ test('picker group fields survive the push/read roundtrip and invalid values are
   assert.ok(low, 'an entry with invalid group fields is still ingested');
   assert.equal(low.pickerGroup, undefined, 'an overlong group name is dropped, not stored');
   assert.equal(low.pickerGroupRank, undefined, 'a negative rank is dropped, not stored');
+});
+
+test('a server error is logged with its code and does not settle stopped', async t => {
+  const f = await fixture(t);
+  let settled = false;
+  f.backend.stopped.then(() => { settled = true; });
+  f.backend.server.emit('error', Object.assign(new Error('synthetic'), { code: 'EMFILE' }));
+  await new Promise(resolve => setImmediate(resolve));
+  const event = f.logs.find(([name]) => name === 'server-error');
+  assert.ok(event, 'the async server error is observed');
+  assert.equal(event[1].code, 'EMFILE');
+  assert.equal(settled, false, 'an error event alone never settles the runtime');
+  assert.equal((await f.health()).service, 'devin-fusion-byok', 'the server keeps answering');
+});
+
+test('close logs stopping before server-closed with the draining flag set', async t => {
+  const f = await fixture(t);
+  await f.backend.close();
+  const names = f.logs.map(([name]) => name);
+  const stopping = names.indexOf('stopping');
+  const closed = names.indexOf('server-closed');
+  assert.ok(stopping !== -1, 'stopping is logged');
+  assert.ok(closed !== -1, 'server-closed is logged');
+  assert.ok(stopping < closed, 'stopping precedes server-closed');
+  const closedFields = f.logs[closed][1];
+  assert.equal(closedFields.draining, true, 'the close event observes the draining state');
 });

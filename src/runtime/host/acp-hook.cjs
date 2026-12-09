@@ -59,7 +59,9 @@ function createAcpRegistry(api, { log, scheduler, attachGraceMs = 30000 } = {}) 
   let wrapped = false;
   let shadowReported = false;
   let probeArmed = false;
+  let probeEpoch = 0;
   let everAttached = false;
+  let attachCount = 0;
   let registrationDescriptor = null;
   let originalRegister = null;
   let updateDescriptor = null;
@@ -96,8 +98,15 @@ function createAcpRegistry(api, { log, scheduler, attachGraceMs = 30000 } = {}) 
       // chain — it stays installed, so the flag must record that. Only a
       // topmost restore (or a foreign chain that dropped us entirely, which
       // is undetectable) means the wrapper is really gone.
-      updateWrapped = api.updateConnection !== updateConnection;
+      updateWrapped = api.updateConnection !== originalUpdate;
     }
+  }
+
+  function noteLayersEmpty() {
+    if (layers.size !== 0) return;
+    unwrap();
+    probeArmed = false;
+    probeEpoch += 1;
   }
 
   function detachConnector(connector) {
@@ -110,7 +119,7 @@ function createAcpRegistry(api, { log, scheduler, attachGraceMs = 30000 } = {}) 
       layer.connectors.delete(connector);
       if (!layer.active && layer.connectors.size === 0) layers.delete(layer.id);
     }
-    if (layers.size === 0) unwrap();
+    noteLayersEmpty();
   }
 
   // Remove contiguous inactive layers from the top of this connector's stack.
@@ -126,7 +135,7 @@ function createAcpRegistry(api, { log, scheduler, attachGraceMs = 30000 } = {}) 
       if (top.connectors.size === 0) layers.delete(top.id);
     }
     if (!stack.length) attachments.delete(connector);
-    if (layers.size === 0) unwrap();
+    noteLayersEmpty();
   }
 
   function registerConnection(connector, ...rest) {
@@ -142,6 +151,7 @@ function createAcpRegistry(api, { log, scheduler, attachGraceMs = 30000 } = {}) 
     let stack = attachments.get(connector);
     if (attached.length) {
       everAttached = true;
+      attachCount += 1;
       if (!stack) { stack = []; attachments.set(connector, stack); }
       stack.push(...attached);
     }
@@ -198,14 +208,17 @@ function createAcpRegistry(api, { log, scheduler, attachGraceMs = 30000 } = {}) 
 
   // We can only wrap registrations that happen after install; connectors that
   // were registered earlier live in a private map we cannot enumerate. If none
-  // ever attaches within the grace window after the first layer installs, all
-  // layers are silently dead — report once so the stall is diagnosable. A
-  // connector that attached and later detached still counts as a live hook.
+  // attaches within the grace window after this activation's first layer
+  // installs, all layers are silently dead — report once so the stall is
+  // diagnosable. The probe is re-armed whenever every layer has gone away:
+  // an earlier activation that did attach must not immunize this one.
   function armAttachProbe() {
     if (probeArmed || !setTimer) return;
     probeArmed = true;
+    const baseline = attachCount;
+    const epoch = probeEpoch;
     const timer = setTimer(() => {
-      if (everAttached || layers.size === 0) return;
+      if (epoch !== probeEpoch || attachCount !== baseline || layers.size === 0) return;
       for (const logger of loggers) {
         try { logger('acp-attach-missing', { graceMs: attachGraceMs }); } catch {}
       }
@@ -234,7 +247,7 @@ function createAcpRegistry(api, { log, scheduler, attachGraceMs = 30000 } = {}) 
           layer.active = false;
           for (const connector of [...layer.connectors]) drain(connector);
           if (layer.connectors.size === 0) layers.delete(id);
-          if (layers.size === 0) unwrap();
+          noteLayersEmpty();
         },
         status() {
           return { id, priority: layer.priority, attached: layer.active, connectors: layer.connectors.size };
@@ -251,6 +264,12 @@ function createAcpRegistry(api, { log, scheduler, attachGraceMs = 30000 } = {}) 
     // party has wrapped over it: the registry is live yet cannot unwind.
     shadowed() {
       return wrapped && api.registerConnection !== registerConnection;
+    },
+    // True once any connector attached since this registry was created. A
+    // host whose ACP connections were registered before install looks the
+    // same as one whose layers are dead, so the diagnostic needs this flag.
+    everAttached() {
+      return everAttached;
     },
   };
 

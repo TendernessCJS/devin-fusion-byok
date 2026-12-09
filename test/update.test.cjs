@@ -59,6 +59,14 @@ test('transport enforces HTTP status byte limits redirect restrictions and timeo
   await assert.rejects(requestBytes(url, { limit: 10, timeout: 10, fetchImpl: (_, { signal }) => new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(Error('timeout')))) }));
   assert.equal((await requestBytes(url, { limit: 10, fetchImpl: async () => new Response('ok') })).toString(), 'ok');
 });
+test('transferBytes resolves a null 200 body as an empty buffer', async () => {
+  const { transferBytes } = require('../src/update/transfer.cjs');
+  const body = await transferBytes('https://api.github.com/a', { limit: 1,
+    open: async () => ({ status: 200, length: 0, body: null, cancel: async () => {} }) });
+  assert.equal(Buffer.isBuffer(body), true);
+  assert.equal(body.length, 0);
+});
+
 test('both package manifests must match trusted identity', async () => {
   const pkg = { name: 'devin-fusion-byok', publisher: 'local', version: '1.0.0' };
   const run = xml => async (_, args) => ({ stdout: args[2].endsWith('.json') ? JSON.stringify(pkg) : xml });

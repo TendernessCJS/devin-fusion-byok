@@ -135,6 +135,7 @@ function installGoalContinue({ nativeMainPath, isEnabled = () => false, log = ()
   const runGenerations = new Map();
   const activeTurns = new Map();
   const ambiguousNotified = new Set();
+  const observedSignals = new Map();
   const owners = new Set();
   let listener = null;
   let commandHandler = null;
@@ -162,6 +163,15 @@ function installGoalContinue({ nativeMainPath, isEnabled = () => false, log = ()
     activeTurns.delete(sessionId);
     nextGeneration(sessionId);
   }
+  function observeOnce(sessionId, key) {
+    const clean = sessionIdentifier(sessionId);
+    if (!clean) return false;
+    let seen = observedSignals.get(clean);
+    if (!seen) observedSignals.set(clean, seen = new Set());
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }
 
   function detach(connector) {
     const entry = connector[ATTACHED];
@@ -172,7 +182,7 @@ function installGoalContinue({ nativeMainPath, isEnabled = () => false, log = ()
       entry.sessions.delete(sessionId);
       clearRun(sessionId);
       owners.delete(sessionId);
-      if (remaining && remaining.connectors.size === 0) sessions.remove(sessionId);
+      if (remaining && remaining.connectors.size === 0) { sessions.remove(sessionId); observedSignals.delete(sessionId); }
       notify(sessionId, 'interrupted', { reason: 'detached' });
     }
     restoreMember(connector, 'forwardClientRequest', entry.forwardWrapper, entry.forwardDescriptor);
@@ -383,8 +393,7 @@ function installGoalContinue({ nativeMainPath, isEnabled = () => false, log = ()
       if (!sessionId) return;
       if (INTERRUPT_METHODS.has(method) ||
           (method === 'ext/method' && request?.params?.method === '_session/elicitation')) {
-        if (adopt(sessionId)) { clearRun(sessionId); touch(sessionId, 'unknown'); }
-        notify(sessionId, 'interrupted', { reason: 'permission' });
+        if (adopt(sessionId) && observeOnce(sessionId, 'permission')) report('goal-permission-observed', { method });
         return;
       }
       if (method !== 'session/update') return;
@@ -439,10 +448,16 @@ function installGoalContinue({ nativeMainPath, isEnabled = () => false, log = ()
         const outcome = meta['cognition.ai/finishedOutcome'];
         const disabled = meta['cognition.ai/inputDisabledReason'];
         const actionReq = meta['cognition.ai/userActionRequired'];
-        if (['completed', 'stopped', 'suspended', 'expired'].includes(outcome) ||
-            (typeof disabled === 'string' && disabled) || (typeof actionReq === 'string' && actionReq)) {
+        if (['completed', 'stopped', 'suspended', 'expired'].includes(outcome)) {
           if (adopted) { clearRun(sessionId); touch(sessionId, 'unknown'); }
           notify(sessionId, 'interrupted', { reason: 'session-inactive' });
+          return;
+        }
+        if (adopted && typeof actionReq === 'string' && actionReq && observeOnce(sessionId, 'session-info:action-required')) {
+          report('goal-session-info-observed', { trigger: 'action-required' });
+        }
+        if (adopted && typeof disabled === 'string' && disabled && observeOnce(sessionId, 'session-info:input-disabled')) {
+          report('goal-session-info-observed', { trigger: 'input-disabled' });
         }
       }
     }

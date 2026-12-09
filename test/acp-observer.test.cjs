@@ -51,6 +51,24 @@ function response() {
   ] };
 }
 
+test('status attached is scoped to registrations after this observer install', () => {
+  const f = fixture(), first = f.install();
+  assert.equal(first.status.attached, false);
+  f.api.registerConnection(f.connection(Promise.resolve(response())));
+  assert.equal(first.status.attached, true);
+  first.dispose();
+  assert.equal(first.status.state, 'disposed');
+  assert.equal(first.status.attached, true, 'the old install still reports what it observed');
+
+  const second = f.install();
+  assert.equal(second.status.attached, false, 'a reinstalled observer ignores earlier host-process attachments');
+  f.api.registerConnection(f.connection(Promise.resolve(response())));
+  assert.equal(second.status.attached, true);
+  second.dispose();
+  assert.equal(second.status.state, 'disposed');
+  assert.equal(typeof second.status.attached, 'boolean');
+});
+
 test('observes future registrations while preserving all native call arguments and exact Promise identity', async () => {
   const f = fixture(), handle = f.install(), data = response(), promise = Promise.resolve(data);
   const connection = f.connection(promise), receiver = {}, token = {}, extra = {};

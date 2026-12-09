@@ -365,17 +365,31 @@ test('a failed read keeps the published catalog instead of wiping it', async () 
   assert.equal(f.changes(), 2, 'each refresh commits through onChange exactly once, including the retained path');
 });
 
-test('an authoritative empty answer still clears backend-sourced entries', async () => {
-  const BACKEND_ENTRY = { uid: 'gpt-5-6-luna-high', label: 'L', disabled: false, isModelRouter: false, harnessUids: ['gpt-5p6'] };
-  let result = { status: 'ready', models: [BACKEND_ENTRY] };
-  const f = syncFixture({ read: async () => result });
-  await f.sync.refresh();
-  assert.ok(f.sync.read().models.some(e => e.uid === 'gpt-5-6-luna-high'));
-  result = { status: 'empty', models: [] };
-  await f.sync.refresh();
-  assert.equal(f.sync.read().models.some(e => e.uid === 'gpt-5-6-luna-high'), false,
-    'an authoritative empty answer is stale-entry cleanup and must still clear');
-  assert.equal(f.sync.read().status, 'empty');
+test('empty and unsupported answers are not authoritative: the view is retained and the wait stays pending', async () => {
+  for (const status of ['empty', 'unsupported']) {
+    const BACKEND_ENTRY = { uid: 'gpt-5-6-luna-high', label: 'L', disabled: false, isModelRouter: false, harnessUids: ['gpt-5p6'] };
+    let result = { status: 'ready', models: [BACKEND_ENTRY] };
+    const f = syncFixture({ read: async () => result });
+    await f.sync.refresh();
+    assert.ok(f.sync.read().models.some(e => e.uid === 'gpt-5-6-luna-high'));
+    result = { status, models: [] };
+    await f.sync.refresh();
+    let resolved = false;
+    void f.sync.whenAuthoritative().then(() => { resolved = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.sync.read().models.some(e => e.uid === 'gpt-5-6-luna-high'), true,
+      status + ' is observable but not proof of completeness — backend-sourced entries are retained');
+    assert.equal(f.sync.read().status, status, 'the status itself is still reported');
+    assert.equal(resolved, false, status + ' never releases a waiter that authority already dropped');
+    assert.equal(f.sync.read().authoritative, false);
+    // A later ready answer with models re-establishes authority and releases
+    // waiters registered during the non-authoritative spell.
+    result = { status: 'ready', models: [BACKEND_ENTRY] };
+    await f.sync.refresh();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(resolved, true, 'ready with models releases the pending wait');
+    assert.equal(f.sync.read().authoritative, true);
+  }
 });
 
 test('readNativeModels passes a valid family uid through and ignores malformed ones', async t => {
@@ -701,6 +715,58 @@ test('a status flip into authority bumps the revision even with identical models
   assert.ok(f.sync.diagnostics().revision > retained, 'the authority flip alone advances the revision');
 });
 
+test('whenAuthoritative resolves only on a ready answer carrying models', async () => {
+  const READY_MODEL = { uid: 'swe-2-high', label: 'P', disabled: false, isModelRouter: false, harnessUids: ['h'] };
+  for (const result of [
+    { status: 'ready', models: [READY_MODEL], expected: true },
+    { status: 'ready', models: [], expected: false },
+    { status: 'empty', models: [], expected: false },
+    { status: 'unsupported', models: [], expected: false },
+  ]) {
+    const f = syncFixture({ read: async () => result });
+    let resolved = false;
+    void f.sync.whenAuthoritative().then(() => { resolved = true; });
+    await f.sync.refresh();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(resolved, result.expected,
+      `${result.status} with ${result.models.length} models: only ready+models is authoritative`);
+  }
+});
+
+test('whenAuthoritative stays pending on unavailable and resolves when authority later arrives', async () => {
+  let result = { status: 'unavailable', models: [] };
+  const f = syncFixture({ read: async () => result });
+  let resolved = false;
+  void f.sync.whenAuthoritative().then(() => { resolved = true; });
+  await f.sync.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(resolved, false, 'an unavailable answer is not authoritative');
+  assert.equal(f.sync.diagnostics().authoritative, false);
+  result = { status: 'ready', models: [OBSERVED_ENTRY] };
+  await f.sync.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(resolved, true, 'the same pending wait resolves at the later flip');
+});
+
+test('whenAuthoritative resolves immediately once the catalog is already authoritative', async () => {
+  const f = syncFixture({ read: async () => ({ status: 'ready', models: [OBSERVED_ENTRY] }) });
+  await f.sync.refresh();
+  let resolved = false;
+  void f.sync.whenAuthoritative().then(() => { resolved = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(resolved, true, 'no further refresh is needed once authority is established');
+});
+
+test('whenAuthoritative never rejects and stop() leaves the wait pending', async () => {
+  const f = syncFixture({ read: async () => ({ status: 'unavailable', models: [] }) });
+  let settled = false;
+  void f.sync.whenAuthoritative().then(() => { settled = true; }, () => { settled = true; });
+  await f.sync.refresh();
+  f.sync.stop();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settled, false, 'a stopped sync neither resolves nor rejects the wait');
+});
+
 test('read() snapshots cannot mutate the published catalog', () => {
   const f = syncFixture();
   f.sync.observeModels([{ ...OBSERVED_ENTRY,
@@ -724,6 +790,28 @@ test('read() snapshots cannot mutate the published catalog', () => {
   assert.deepEqual(second.models[0].fusionMetadata, [{ key: 'k', value: 'v' }]);
   assert.equal(f.sync.diagnostics().revision, revisionBefore,
     'external snapshot mutation never moves the catalog revision');
+});
+
+test('stop() drops authority and the status so a restarted generation waits for a fresh observation', async t => {
+  let result = { status: 'ready', models: [OBSERVED_ENTRY] };
+  const f = syncFixture({ read: async () => result });
+  await f.sync.refresh();
+  assert.equal(f.sync.read().authoritative, true);
+  const snapshot = f.sync.read().models.length;
+  f.sync.stop();
+  assert.equal(f.sync.read().authoritative, false, 'authority never survives a stop');
+  assert.equal(f.sync.read().status, 'loading', 'the status rewinds to loading');
+  assert.equal(f.sync.read().models.length, snapshot, 'the published snapshot is retained for rendering');
+  // A waiter registered now must not resolve from the retired verdict, even
+  // though the exact same catalog bytes are still published.
+  let resolved = false;
+  void f.sync.whenAuthoritative().then(() => { resolved = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(resolved, false, 'the retired verdict must not release a new wait on its own');
+  f.sync.start();
+  t.after(() => f.sync.stop());
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(resolved, true, 'the fresh authoritative observation releases the new wait');
 });
 
 test('stop() then start() resumes refreshing', async t => {

@@ -8,7 +8,7 @@ const { createSandboxLoader } = require('./helpers/sandbox.cjs');
 const filename = path.resolve(__dirname, '../src/activation/remote-support.cjs');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(t, { install } = {}) {
+function fixture(t, { install, remoteName, expectStubs = true } = {}) {
   const installCalls = [], logs = [], disposed = [];
   const behavior = install || (() => ({
     sshForward: true, tunnel: true, resolver: true,
@@ -18,8 +18,10 @@ function fixture(t, { install } = {}) {
     '../runtime/host/remote-tunnel.cjs': {
       installRemoteSupport: options => { installCalls.push(options); return behavior(options); } },
   } });
-  t.after(() => loader.assertStubsUsed('remote-support'));
-  const vscode = { extensions: { getExtension: () => undefined }, env: {} };
+  // Negative-path fixtures use the stub as a canary: the test asserts it was
+  // never hit, so the usual positive stub-usage check would be backwards.
+  if (expectStubs) t.after(() => loader.assertStubsUsed('remote-support'));
+  const vscode = { extensions: { getExtension: () => undefined }, env: remoteName ? { remoteName } : {} };
   const support = loader.module.exports.createRemoteSupport({ vscode, root: '/root', log: event => logs.push(event) });
   return { support, installCalls, logs, disposed, loader };
 }
@@ -30,6 +32,22 @@ test('concurrent and repeated starts install exactly once', async t => {
   assert.equal(f.installCalls.length, 1, 'concurrent starts share the in-flight install');
   await f.support.start();
   assert.equal(f.installCalls.length, 1, 'a completed install is never repeated');
+});
+
+test('a devin-cloud window skips remote support observably without installing', async t => {
+  const f = fixture(t, { remoteName: 'devin-cloud+abc', expectStubs: false });
+  await f.support.start();
+  await f.support.start();
+  assert.equal(f.installCalls.length, 0, 'installRemoteSupport must never wrap a devin-cloud resolver');
+  assert.deepEqual(f.logs, ['remote-cloud-unsupported']);
+  assert.equal(f.support.capabilities(), null);
+});
+
+test('an ssh-remote window still installs remote support', async t => {
+  const f = fixture(t, { remoteName: 'ssh-remote+host' });
+  await f.support.start();
+  assert.equal(f.installCalls.length, 1);
+  assert.deepEqual(f.logs, []);
 });
 
 test('a failed install logs once, never throws, and a later start retries', async t => {

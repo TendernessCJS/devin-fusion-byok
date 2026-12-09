@@ -79,6 +79,8 @@ function createModelsView(ui) {
     const drift = state().catalogDrift;
     if (drift) container.append(element('p', { class: 'warn mb',
       text: t('models.drift', { count: drift.missing }) }));
+    const acp = (state().health?.items || []).find(item => item.id === 'acp');
+    if (acp && acp.state !== 'ok' && acp.hint) container.append(element('p', { class: 'warn mb', text: acp.hint }));
     const search = element('input', { type: 'search', placeholder: t('models.search'), 'aria-label': t('models.searchImportedAria'),
       oninput: event => { selection.modelSearch = event.target.value; renderModelRows(); } });
     search.value = selection.modelSearch;

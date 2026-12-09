@@ -33,12 +33,25 @@ function describeError(error) {
   return message ? { code, message } : { code };
 }
 
+// devin-cloud windows are outside the supported remote surface entirely —
+// shared by the install guard here and the pre-write enable gate, which must
+// agree exactly or one of them strands the other.
+const isCloudRemote = remoteName =>
+  typeof remoteName === 'string' && (remoteName === 'devin-cloud' || remoteName.startsWith('devin-cloud+'));
+
 function createRemoteSupport({ vscode, root, nativeMain, isEnabled = () => true, log = () => {} }) {
-  let install = null, generation = 0, manager = null;
+  let install = null, generation = 0, manager = null, cloudUnsupportedLogged = false;
   // One live install per generation: `manager` is the persistent guard, so a
   // completed install is never repeated (a second installRemoteSupport would
   // wrap spawn/resolver a second time and only one copy would be restorable).
   function start() {
+    if (isCloudRemote(vscode.env?.remoteName)) {
+      if (!cloudUnsupportedLogged) {
+        cloudUnsupportedLogged = true;
+        try { log('remote-cloud-unsupported'); } catch {}
+      }
+      return Promise.resolve();
+    }
     if (manager) return Promise.resolve();
     if (install) return install;
     const current = generation;
@@ -100,4 +113,4 @@ function probeRemoteSupport({ vscode, root, nativeMain, log = () => {} }) {
   } finally { try { installed.dispose(); } catch {} }
 }
 
-module.exports = { discoverRemoteMain, createRemoteSupport, describeError, probeRemoteSupport };
+module.exports = { discoverRemoteMain, createRemoteSupport, describeError, probeRemoteSupport, isCloudRemote };

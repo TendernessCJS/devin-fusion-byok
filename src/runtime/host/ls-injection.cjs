@@ -43,14 +43,13 @@ function heartbeatPort(args) {
 
 /**
  * Route the window's renderer LS clients through owned per-port HTTP bridges.
- * The main LS port (learned via setPort or Heartbeat) and every child LS port
- * (learned via setChildLanguageServerInfo) each get their own bridge, kept in a
- * port-keyed map instead of a single active slot: switching ports no longer
- * cuts in-flight requests. Idle bridges are reclaimed after ttlMs without
- * activity (a setPort/child-info call pointing at them, or a request forwarded
- * through them via the bridge's onActivity callback). An explicit setPort to a
- * different port still retires the previous main bridge immediately, because
- * the renderer just declared a new main LS.
+ * Every observed LS port (learned via setPort or Heartbeat) gets its own bridge,
+ * kept in a port-keyed map instead of a single active slot: switching ports no
+ * longer cuts in-flight requests. Idle bridges are reclaimed after ttlMs without
+ * activity (a setPort call pointing at them, or a request forwarded through them
+ * via the bridge's onActivity callback). An explicit setPort to a different port
+ * still retires the previous main bridge immediately, because the renderer just
+ * declared a new main LS.
  * createBridge(originalPort, { onActivity }) must return { port, close() }.
  * No app files, auth state, settings, or process environment are changed here.
  */
@@ -89,11 +88,8 @@ async function installLsInjection({ nativeMainPath, createBridge, log = () => {}
 
   const requestDescriptor = Object.getOwnPropertyDescriptor(http, 'request');
   const setPortDescriptor = Object.getOwnPropertyDescriptor(api, 'setPort');
-  const childInfoDescriptor = typeof api.setChildLanguageServerInfo === 'function'
-    ? Object.getOwnPropertyDescriptor(api, 'setChildLanguageServerInfo') : null;
   const originalRequest = http.request;
   const originalSetPort = api.setPort;
-  const originalSetChildInfo = api.setChildLanguageServerInfo;
   let disposed = false;
   let disposePromise;
   let originalPort = null;
@@ -102,8 +98,6 @@ async function installLsInjection({ nativeMainPath, createBridge, log = () => {}
   const bridges = new Map();
   const creating = new Map();
   const setters = new Map();
-  const childSetters = new Map();
-  const childPorts = new Set();
   const proxyPorts = new Set();
   const closed = new WeakSet();
   let shadowReported = false;
@@ -151,8 +145,8 @@ async function installLsInjection({ nativeMainPath, createBridge, log = () => {}
     if (!entry) return;
     // The current main bridge is the port the renderer is actively pointed
     // at: its lifetime is governed by setPort and dispose, never by the idle
-    // TTL. The TTL only reclaims child-LS and superseded bridges.
-    if (entry.main && entry.port === originalPort) { arm(entry); return; }
+    // TTL. The TTL only reclaims superseded bridges.
+    if (entry.port === originalPort) { arm(entry); return; }
     // A request may have raced the timer; re-arm instead of closing a live bridge.
     if (now() - entry.lastUsed < ttlMs) { arm(entry); return; }
     bridges.delete(port);
@@ -162,44 +156,31 @@ async function installLsInjection({ nativeMainPath, createBridge, log = () => {}
 
   function publish(entry) {
     if (disposed) return;
-    if (entry.main && entry.port === originalPort) {
+    if (entry.port === originalPort) {
       const setter = setters.get(entry.port) || { thisArg: api, extraArgs: [] };
       Reflect.apply(originalSetPort, setter.thisArg, [entry.bridgePort, ...setter.extraArgs]);
     }
-    const child = childSetters.get(entry.port);
-    if (child) {
-      try {
-        Reflect.apply(originalSetChildInfo, child.thisArg,
-          [{ ...child.args[0], port: entry.bridgePort }, ...child.args.slice(1)]);
-      } catch (_) { /* Replay best-effort; the next native call rewrites again. */ }
-    }
   }
 
-  function ensureBridge(port, { main = false } = {}) {
+  function ensureBridge(port) {
     if (disposed || !port || proxyPorts.has(port)) return;
-    if (main) {
-      originalPort = port;
-      // A newer main observation supersedes earlier pending main creations:
-      // their late bridges are closed unpublished, exactly as before.
-      for (const attempt of creating.values()) {
-        if (attempt.main && attempt.port !== port) attempt.superseded = true;
-      }
-      const existing = bridges.get(port);
-      if (existing) {
-        existing.main = true;
-        touch(port);
-        state = 'ready';
-        return;
-      }
-    } else if (bridges.has(port)) {
+    originalPort = port;
+    // A newer observation supersedes earlier pending creations: their late
+    // bridges are closed unpublished, exactly as before.
+    for (const attempt of creating.values()) {
+      if (attempt.port !== port) attempt.superseded = true;
+    }
+    const existing = bridges.get(port);
+    if (existing) {
       touch(port);
+      state = 'ready';
       return;
     }
-    if (creating.has(port)) {
-      if (main) creating.get(port).main = true;
-      return;
-    }
-    const attempt = { port, main, superseded: false };
+    // A live pending creation dedupes; a superseded one does not — its late
+    // completion closes unpublished, while the port gets a fresh replacement.
+    const pending = creating.get(port);
+    if (pending && !pending.superseded) return;
+    const attempt = { port, superseded: false };
     creating.set(port, attempt);
     pendingCount++;
     state = 'connecting';
@@ -222,7 +203,7 @@ async function installLsInjection({ nativeMainPath, createBridge, log = () => {}
         return;
       }
       proxyPorts.add(bridgePort);
-      const entry = { port, bridge, bridgePort, main: attempt.main, lastUsed: now(), timer: null };
+      const entry = { port, bridge, bridgePort, lastUsed: now(), timer: null };
       bridges.set(port, entry);
       arm(entry);
       try {
@@ -242,7 +223,9 @@ async function installLsInjection({ nativeMainPath, createBridge, log = () => {}
       }
     }).finally(() => {
       pendingCount--;
-      creating.delete(port);
+      // Only the attempt still owning the slot may clear it: a superseded
+      // completion must not delete its replacement.
+      if (creating.get(port) === attempt) creating.delete(port);
     });
   }
 
@@ -250,7 +233,7 @@ async function installLsInjection({ nativeMainPath, createBridge, log = () => {}
     const result = Reflect.apply(originalRequest, this, args);
     try {
       const port = heartbeatPort(args);
-      if (port) ensureBridge(port, { main: !childPorts.has(port) });
+      if (port) ensureBridge(port);
     } catch (_) { /* Leave malformed native calls unchanged. */ }
     return result;
   }
@@ -268,33 +251,14 @@ async function installLsInjection({ nativeMainPath, createBridge, log = () => {}
         // Explicit main-port switch: the old main LS is gone, so its bridge is
         // retired eagerly rather than left to idle out.
         const previous = bridges.get(originalPort);
-        if (previous?.main) {
-          previous.main = false;
+        if (previous) {
           bridges.delete(originalPort);
           if (previous.timer) clearTimer(previous.timer);
           void close(previous.bridge);
         }
       }
-      ensureBridge(port, { main: true });
+      ensureBridge(port);
       if (entry) touch(port);
-    }
-    return result;
-  }
-
-  function setChildLanguageServerInfo(...args) {
-    noteHook();
-    const info = args[0];
-    const port = info && typeof info === 'object' ? portNumber(info.port) : null;
-    const nativePort = port && !proxyPorts.has(port);
-    const entry = nativePort ? bridges.get(port) : null;
-    const forwarded = !disposed && entry
-      ? [{ ...info, port: entry.bridgePort }, ...args.slice(1)] : args;
-    const result = Reflect.apply(originalSetChildInfo, this, forwarded);
-    if (!disposed && nativePort) {
-      childPorts.add(port);
-      childSetters.set(port, { thisArg: this, args });
-      if (entry) touch(port);
-      else ensureBridge(port, { main: false });
     }
     return result;
   }
@@ -322,12 +286,9 @@ async function installLsInjection({ nativeMainPath, createBridge, log = () => {}
       for (const attempt of creating.values()) attempt.superseded = true;
       restore(http, 'request', request, requestDescriptor, originalRequest);
       restore(api, 'setPort', setPort, setPortDescriptor, originalSetPort);
-      if (childInfoDescriptor) {
-        restore(api, 'setChildLanguageServerInfo', setChildLanguageServerInfo, childInfoDescriptor, originalSetChildInfo);
-      }
       if (api[INSTANCE] === handle) delete api[INSTANCE];
       const entries = [...bridges.values()];
-      if (entries.some(entry => entry.main && entry.port === originalPort)) {
+      if (entries.some(entry => entry.port === originalPort)) {
         // If another extension has wrapped ours, retain that wrapper and ask it
         // to restore the native port. Our disposed wrapper simply passes through.
         const setter = setters.get(originalPort) || { thisArg: api, extraArgs: [] };
@@ -346,14 +307,10 @@ async function installLsInjection({ nativeMainPath, createBridge, log = () => {}
   try {
     http.request = request;
     api.setPort = setPort;
-    if (childInfoDescriptor) api.setChildLanguageServerInfo = setChildLanguageServerInfo;
     Object.defineProperty(api, INSTANCE, { value: handle, configurable: true });
   } catch (error) {
     restore(http, 'request', request, requestDescriptor, originalRequest);
     restore(api, 'setPort', setPort, setPortDescriptor, originalSetPort);
-    if (childInfoDescriptor) {
-      restore(api, 'setChildLanguageServerInfo', setChildLanguageServerInfo, childInfoDescriptor, originalSetChildInfo);
-    }
     throw error;
   }
   report('ls injection waiting for native port');

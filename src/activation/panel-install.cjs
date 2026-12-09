@@ -7,6 +7,7 @@ const { createManager } = require('../panel/manager.cjs');
 const { statusTooltip } = require('../panel/status-text.cjs');
 const { safeError } = require('./errors.cjs');
 const { checkInjectionHealth } = require('../runtime/host/injection-health.cjs');
+const { isOwnUid } = require('../catalog.cjs');
 const { PORT } = require('../runtime/port.cjs');
 const { translator } = require('../i18n/index.cjs');
 
@@ -48,6 +49,8 @@ function createPanelHost({ vscode, context, config, configFile, root, log, outpu
       cliCache: cacheSync.report(),
       acpObserved: runtime().acpObservation().seq,
       acpOwnModels: runtime().acpObservation().ownModels,
+      acpAttached: runtime().acpObservation().attached,
+      ownModels: (catalog().models || []).filter(model => isOwnUid(model.uid)).length,
       t,
     });
     manager = createManager({ t, read: config, write: (next, baseline) => updateConfig(configFile, doc => applyKeyDelta(doc, next, baseline)),

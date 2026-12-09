@@ -55,12 +55,13 @@ function panelClient(createModelsView, createFusionView, createSettingsView, vsc
   // posts state before the result) re-applies the lock from render(), and a
   // node-born copy of the original would be overwritten with `true` at that
   // moment — the control would then be restored to `true` and stay dead for the
-  // rest of the panel's life. Recorded once per node, on first lock.
+  // rest of the panel's life. First lock records the pre-lock state; a busy
+  // refresh re-records it only after render has restored the panel's intent.
   const lockedControls = new Map();
 
-  function lockControls() {
+  function lockControls(refresh = false) {
     for (const node of controls()) {
-      if (!lockedControls.has(node)) lockedControls.set(node, node.disabled);
+      if (refresh || !lockedControls.has(node)) lockedControls.set(node, node.disabled);
       node.disabled = true;
     }
   }
@@ -233,6 +234,10 @@ function panelClient(createModelsView, createFusionView, createSettingsView, vsc
 
   function render() {
     if (!state) return;
+    // Static nodes are still disabled by the in-flight lock when a mid-request
+    // state push re-renders. Restore their recorded pre-lock state first so the
+    // refresh below records the panel's current intent rather than the lock itself.
+    if (busy) for (const [node, disabled] of lockedControls) node.disabled = disabled;
     if (!state.providers.some(provider => provider.id === selection.providerId)) selection.providerId = state.providers[0]?.id || '';
     remember();
     const active = document.activeElement;
@@ -253,7 +258,7 @@ function panelClient(createModelsView, createFusionView, createSettingsView, vsc
     fusionView.render();
     for (const [key, top] of scrolls) { const node = scrollTargets.get(key); if (node) node.scrollTop = top; }
     if (pageTop !== null) document.scrollingElement.scrollTop = pageTop;
-    if (busy) lockControls();
+    if (busy) lockControls(true);
     if (!focusedKey) return;
     // Never pull focus back into a webview the user has left (the panel can stay
     // alive while hidden — retainContextWhenHidden — and stealing focus from the

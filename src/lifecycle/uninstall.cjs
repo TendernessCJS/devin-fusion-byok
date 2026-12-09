@@ -16,7 +16,8 @@ function restoreFile(receipt, { beforeCommit } = {}) {
   try { fs.writeFileSync(backup, source, { mode: 0o600, flag: 'wx' }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
   const temporary = settingsFile + '.' + crypto.randomUUID();
   try {
-    fs.writeFileSync(temporary, restored.text, { mode: stat.mode & 0o600, flag: 'wx' });
+    fs.writeFileSync(temporary, restored.text, { mode: stat.mode & 0o777, flag: 'wx' });
+    fs.chmodSync(temporary, stat.mode & 0o777);
     beforeCommit?.();
     if (fs.readFileSync(settingsFile, 'utf8') !== source) throw new Error('Settings changed during restoration');
     fs.renameSync(temporary, settingsFile);

@@ -343,6 +343,18 @@ test('the settings tab exposes the CLI cache refresh and reports the last run', 
   assert.ok(posts.some(message => message.type === 'refreshCliCaches'), 'the button asks the host to refresh');
 });
 
+test('the cache report surfaces injected counts per rewritten file and tolerates reports without details', () => {
+  const { byId, receive } = panel();
+  receive({ data: { type: 'state', state: { ...state(), cliCache: { at: '2026-10-14T12:00:00.000Z', checked: 2,
+    refreshed: ['team_settings.abcd1234.bin'], skipped: [], errors: [],
+    details: [{ name: 'team_settings.abcd1234.bin', missing: 3, stale: 0, injected: 3 }] } } } });
+  assert.match(textOf(byId('cache-report')), /team_settings 注入 3 条/);
+  receive({ data: { type: 'state', state: { ...state(), cliCache: { at: '2026-10-14T12:00:00.000Z', checked: 1,
+    refreshed: ['model_configs_v5.abcd1234.bin'], skipped: [], errors: [] } } } });
+  assert.match(textOf(byId('cache-report')), /已重写 model_configs_v5/, 'a pre-details report still renders the rewritten line');
+  assert.doesNotMatch(textOf(byId('cache-report')), /注入/, 'no injected line without details');
+});
+
 
 test('the cache report splits own counts by identity only when two coexist', () => {
   const { byId, receive } = panel();
@@ -387,6 +399,30 @@ test('the settings tab summarizes backend and catalog status', () => {
   assert.match(textOf(byId('settings-status')), /后台服务 运行中 · 官方目录 已同步/);
   receive({ data: { type: 'state', state: { ...state(), backendStatus: 'port_in_use', nativeCatalogStatus: 'empty' } } });
   assert.match(textOf(byId('settings-status')), /后台服务 异常（port_in_use） · 官方目录 未同步/);
+});
+
+test('the settings tab only offers reload when the acp item carries the reload action', () => {
+  const { byId, receive } = panel();
+  const health = (stateValue, hint, action) => ({ ok: stateValue !== 'bad', items: [
+    { id: 'acp', label: '会话模型', state: stateValue, hint, ...(action ? { action } : {}) }] });
+  const reloads = () => collect(byId('settings-status'), 'button', node => textOf(node) === '重载窗口');
+  receive({ data: { type: 'state', state: { ...state(), health: health('unknown', 'unattached-acp-copy') } } });
+  assert.match(textOf(byId('settings-status')), /unattached-acp-copy/);
+  assert.equal(reloads().length, 0, 'an unattached observer explains itself without asking for a reload');
+  receive({ data: { type: 'state', state: { ...state(), health: health('unknown', 'pending-acp-copy', 'reload') } } });
+  assert.match(textOf(byId('settings-status')), /pending-acp-copy/);
+  assert.equal(reloads().length, 1, 'a live but unverified session surface offers the contextual reload');
+  assert.notEqual(textOf(reloads()[0]), 'panel.reload', 'the button uses localized copy rather than the raw key');
+  receive({ data: { type: 'state', state: { ...state(), health: health('ok', 'pending-acp-copy', 'reload') } } });
+  assert.doesNotMatch(textOf(byId('settings-status')), /pending-acp-copy/);
+  assert.equal(reloads().length, 0, 'a verified acp session renders neither hint nor reload button');
+});
+
+test('the models tab surfaces a non-ok acp health hint', () => {
+  const { byId, receive } = panel();
+  receive({ data: { type: 'state', state: { ...state(), health: { ok: true, items: [
+    { id: 'acp', label: '会话模型', state: 'unknown', hint: 'pending-acp-copy' }] } } } });
+  assert.match(textOf(byId('models')), /pending-acp-copy/);
 });
 
 test('a state render mid-request keeps the busy lock but must not stick it', async () => {
@@ -839,10 +875,11 @@ test('bundle-level drift markers render readable artifact and marker names', () 
   const cliCache = { at: '2026-10-16T12:00:00.000Z', checked: 1, refreshed: [], skipped: [], errors: [] };
   receive({ data: { type: 'state', state: { ...state(), cliCache,
     nativeContract: { status: 'drift', appVersion: '3.11.216',
-      missing: { desktop: ['devin.refreshUserStatus'], chat: ['artifact-missing'] } } } } });
+      missing: { desktop: ['userStatusProtoBinaryBase64'], acp: ['artifact-missing'], exthost: ['artifact-missing'] } } } } });
   const report = textOf(byId('cache-report'));
-  assert.match(report, /桌面主 bundle 缺少 devin.refreshUserStatus/);
-  assert.match(report, /聊天 bundle 缺少 文件不存在/);
+  assert.match(report, /桌面主 bundle 缺少 userStatusProtoBinaryBase64/);
+  assert.match(report, /ACP 客户端 bundle 缺少 文件不存在/);
+  assert.match(report, /扩展宿主 bundle 缺少 文件不存在/);
 });
 
 test('element() refuses attribute keys that could navigate or load resources', () => {

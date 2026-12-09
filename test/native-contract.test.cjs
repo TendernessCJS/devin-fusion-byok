@@ -18,14 +18,14 @@ after(() => { for (const root of roots) fs.rmSync(root, { recursive: true, force
 
 const ALL_CLI = [...REQUIRED.cli, ...INFORMATIONAL.cli];
 const ALL_LS = [...REQUIRED.ls, ...INFORMATIONAL.ls];
-const ALL_DESKTOP = [...REQUIRED.desktop, ...INFORMATIONAL.desktop];
-const ALL_CHAT = [...REQUIRED.chat, ...INFORMATIONAL.chat];
+const ALL_DESKTOP = [...REQUIRED.desktop, ...(INFORMATIONAL.desktop || [])];
 const ALL_ACP = [...REQUIRED.acp, ...INFORMATIONAL.acp];
+const ALL_EXTHOST = [...REQUIRED.exthost, ...INFORMATIONAL.exthost];
 
 // Production layout: extensionPath is the windsurf extension dir itself
 // (what vscode.extensions.getExtension reports), not the devin subdir.
 function fakeApp({ cliMarkers = ALL_CLI, lsMarkers = ALL_LS,
-    desktopMarkers = ALL_DESKTOP, chatMarkers = ALL_CHAT, acpMarkers = ALL_ACP,
+    desktopMarkers = ALL_DESKTOP, acpMarkers = ALL_ACP, exthostMarkers = ALL_EXTHOST,
     version = '3.11.216' } = {}) {
   const root = tmpdir();
   const app = path.join(root, 'Devin.app', 'Contents', 'Resources', 'app');
@@ -38,8 +38,8 @@ function fakeApp({ cliMarkers = ALL_CLI, lsMarkers = ALL_LS,
   write(path.join(ext, 'devin', 'bin', 'devin'), cliMarkers);
   write(path.join(ext, 'bin', 'language_server_macos_arm'), lsMarkers);
   write(path.join(app, 'out', 'vs', 'workbench', 'workbench.desktop.main.js'), desktopMarkers);
-  write(path.join(app, 'out', 'vs', 'workbench', 'windsurf-chat-client', 'index.js'), chatMarkers);
   write(path.join(ext, 'dist', 'extension.js'), acpMarkers);
+  write(path.join(app, 'out', 'vs', 'workbench', 'api', 'node', 'extensionHostProcess.js'), exthostMarkers);
   fs.writeFileSync(path.join(app, '..', '..', 'Info.plist'),
     `<?xml version="1.0"?><plist><dict><key>CFBundleShortVersionString</key>\n<string>${version}</string></dict></plist>`);
   return { root, extensionPath: ext, cacheFile: path.join(root, 'native-contract.json'),
@@ -54,7 +54,7 @@ test('first run scans, reports ok and writes a signature-keyed cache', async () 
   assert.equal(result.appVersion, '3.11.216');
   assert.deepEqual(logs.map(([k]) => k), ['native-contract-ok']);
   const cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
-  const sig = [files.cli, files.ls, files.desktop, files.chat, files.acp]
+  const sig = [files.cli, files.ls, files.desktop, files.acp, files.exthost]
     .map(f => sha256(f));
   const sigJoined = (await Promise.all(sig)).join(':');
   assert.equal(cache.signature, sigJoined);
@@ -126,7 +126,7 @@ test('a corrupt cache file is treated as no cache and rescanned', async () => {
 });
 
 test('markers spanning the 4 MB chunk boundary are still found', async () => {
-  const { extensionPath, cacheFile, files } = fakeApp({ cliMarkers: [], lsMarkers: [], desktopMarkers: [], chatMarkers: [] });
+  const { extensionPath, cacheFile, files } = fakeApp({ cliMarkers: [], lsMarkers: [], desktopMarkers: [] });
   const marker = Buffer.from('cascade_model_config_data');
   const file = files.ls;
   // First half of the marker ends exactly at the 4 MB read boundary, second
@@ -204,7 +204,7 @@ test('each artifact is scanned exactly once for both marker tiers', async () => 
   try {
     const result = await checkNativeContract({ extensionPath, cacheFile });
     assert.equal(result.status, 'ok');
-    const paths = [files.cli, files.ls, files.desktop, files.chat, files.acp];
+    const paths = [files.cli, files.ls, files.desktop, files.acp, files.exthost];
     // Two read streams per artifact (one hash pass + one marker scan) = 10
     // total; an eleventh stream would mean a tier was split into a second scan.
     for (const file of paths) assert.equal(scanned.filter(f => f === file).length, 2, file);
@@ -234,23 +234,46 @@ test('a missing required marker on the desktop bundle reports drift', async () =
   assert.deepEqual(result.missing.desktop, ['cascade_model_config_data']);
 });
 
-test('the deleted refreshUserStatus marker is informational, not drift', async () => {
-  const { extensionPath, cacheFile, files } = fakeApp({
-    desktopMarkers: ALL_DESKTOP.filter(m => m !== 'devin.refreshUserStatus') });
+test('a missing desktop bundle is drift, not unavailable', async () => {
+  const { extensionPath, cacheFile } = fakeApp({ desktopMarkers: null });
   const result = await checkNativeContract({ extensionPath, cacheFile });
-  assert.equal(result.status, 'ok', '3.12.17 dropped the command: its absence is the steady state');
-  assert.deepEqual(result.informational.desktop, ['devin.refreshUserStatus']);
+  assert.equal(result.status, 'drift');
+  assert.deepEqual(result.missing.desktop, ['artifact-missing']);
 });
 
-test('a missing chat bundle is drift, not unavailable', async () => {
-  const { extensionPath, cacheFile, files } = fakeApp({ chatMarkers: null });
-  const logs = [];
-  const result = await checkNativeContract({ extensionPath, cacheFile, log: (k, v) => logs.push([k, v]) });
-  assert.equal(result.status, 'drift');
-  assert.deepEqual(result.missing.chat, ['artifact-missing']);
-  assert.equal(logs[0][0], 'native-contract-drift');
-  const cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
-  assert.equal(cache.status, 'drift', 'a renamed bundle must stay visible, cached as drift');
+const reportScript = path.join(__dirname, '..', 'scripts', 'native-contract-report.cjs');
+function runReport(extensionPath) {
+  const { execFileSync } = require('node:child_process');
+  const out = execFileSync(process.execPath, [reportScript, `--extension-path=${extensionPath}`, '--json'], { encoding: 'utf8' });
+  return JSON.parse(out);
+}
+
+test('the report script marks a missing desktop bundle as drift', () => {
+  const { extensionPath } = fakeApp({ desktopMarkers: null });
+  const report = runReport(extensionPath);
+  assert.equal(report.status, 'drift');
+  assert.deepEqual(report.missing.desktop, ['artifact-missing']);
+  assert.equal(report.artifacts.desktop.exists, false);
+});
+
+test('the report script reports an unrecognised layout as unavailable', () => {
+  const dir = tmpdir();
+  const report = runReport(dir);
+  assert.equal(report.status, 'unavailable');
+  assert.equal(report.code, 'layout-unknown');
+});
+
+test('a missing informational marker is reported without drift', async () => {
+  const infoRun = fakeApp({ cliMarkers: ALL_CLI.filter(m => m !== 'max_turn_requests') });
+  const infoResult = await checkNativeContract({ extensionPath: infoRun.extensionPath, cacheFile: infoRun.cacheFile });
+  assert.equal(infoResult.status, 'ok', 'an informational miss must not become drift');
+  assert.deepEqual(infoResult.informational.cli, ['max_turn_requests']);
+  assert.deepEqual(infoResult.missing, {});
+
+  const requiredRun = fakeApp({ cliMarkers: ALL_CLI.filter(m => m !== 'GetCliModelConfigs') });
+  const requiredResult = await checkNativeContract({ extensionPath: requiredRun.extensionPath, cacheFile: requiredRun.cacheFile });
+  assert.equal(requiredResult.status, 'drift', 'the REQUIRED-miss contrast must remain drift');
+  assert.deepEqual(requiredResult.missing.cli, ['GetCliModelConfigs']);
 });
 
 test('a missing CLI binary still reports unavailable and writes no cache', async () => {
@@ -282,7 +305,7 @@ test('the devin subdir path resolves to the same app root', async () => {
   const { extensionPath } = fakeApp();
   const viaExt = artifacts(extensionPath);
   const viaDevin = artifacts(path.join(extensionPath, 'devin'));
-  for (const key of ['appRoot', 'cli', 'ls', 'desktop', 'chat', 'acp', 'plist'])
+  for (const key of ['appRoot', 'cli', 'ls', 'desktop', 'acp', 'exthost', 'plist'])
     assert.equal(viaDevin[key], viaExt[key], `${key} must resolve identically`);
 });
 
@@ -387,6 +410,19 @@ test('a missing acp bundle is drift, not unavailable', async () => {
   assert.equal(result.status, 'drift');
   assert.deepEqual(result.missing.acp, ['artifact-missing']);
   assert.equal(logs[0][0], 'native-contract-drift');
+  const cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  assert.equal(cache.status, 'drift', 'a renamed bundle must stay visible, cached as drift');
+});
+
+test('a missing exthost bundle is drift, not unavailable', async () => {
+  const { extensionPath, cacheFile } = fakeApp({ exthostMarkers: null });
+  const logs = [];
+  const result = await checkNativeContract({ extensionPath, cacheFile, log: (k, v) => logs.push([k, v]) });
+  assert.equal(result.status, 'drift');
+  assert.deepEqual(result.missing.exthost, ['artifact-missing']);
+  assert.equal(logs[0][0], 'native-contract-drift');
+  const cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  assert.equal(cache.status, 'drift', 'a renamed extension host bundle must stay visible, cached as drift');
 });
 
 test('a probe:1 cache is never reused even when stat and signature match', async () => {

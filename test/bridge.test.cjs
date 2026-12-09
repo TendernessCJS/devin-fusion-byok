@@ -1260,3 +1260,63 @@ test('an aborted request during catalog transform cannot resurrect the finish wa
   assert.equal(res.listenerCount('finish'), 0, 'finish listener removed by the abort');
   assert.equal(hits, 1);
 });
+
+test('an upstream connect refusal logs exactly one forward-failed with phase connect and answers 502', async t => {
+  const events = [];
+  const probe = await listen(() => {});
+  const deadPort = probe.port;
+  await probe.close();
+  const bridge = await createLsBridge(deadPort, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
+    timeouts: { connectMs: 5000, firstResponseMs: 5000, idleMs: 5000 } });
+  t.after(() => bridge.close());
+  const outcome = await settleWithin(request(bridge.port, LS + 'Heartbeat'));
+  assert.ok(!outcome.timeout);
+  assert.equal(outcome.value.status, 502);
+  const failures = events.filter(([event]) => event === 'forward-failed');
+  assert.equal(failures.length, 1, 'exactly one failure line per failed request');
+  assert.equal(failures[0][1].phase, 'connect');
+  assert.equal(failures[0][1].rpc, 'Heartbeat');
+  assert.equal(failures[0][1].code, 'ECONNREFUSED');
+  assert.deepEqual(Object.keys(failures[0][1]).sort(), ['code', 'phase', 'rpc'], 'only allowlisted fields are logged');
+  assert.deepEqual(events.filter(([event]) => event === 'forward-timeout'), [], 'no timeout fires on a fast refusal');
+});
+
+test('an upstream drop after piped headers logs exactly one forward-failed with phase stream', async t => {
+  const events = [];
+  const native = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/connect+proto' });
+    res.write(Buffer.from([1, 2, 3]));
+    setTimeout(() => res.socket.destroy(), 20);
+  });
+  t.after(() => native.close());
+  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
+    timeouts: { connectMs: 5000, firstResponseMs: 5000, idleMs: 5000 } });
+  t.after(() => bridge.close());
+  const outcome = await settleWithin(request(bridge.port, LS + 'Heartbeat'));
+  assert.ok(outcome.error || outcome.timeout || outcome.value, 'the client request settles instead of hanging');
+  const failures = events.filter(([event]) => event === 'forward-failed');
+  assert.equal(failures.length, 1, 'exactly one failure line even though close and error both fire');
+  assert.equal(failures[0][1].phase, 'stream', 'headers already reached the client, so this is a truncated stream');
+  assert.equal(failures[0][1].rpc, 'Heartbeat');
+  assert.equal(typeof failures[0][1].code, 'string');
+  assert.deepEqual(Object.keys(failures[0][1]).sort(), ['code', 'phase', 'rpc']);
+  assert.deepEqual(events.filter(([event]) => event === 'forward-timeout'), [], 'a fast failure is not a timeout');
+});
+
+test('a timeout logs forward-timeout only and never forward-failed', async t => {
+  const events = [];
+  const native = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.write('{"partial":');
+  });
+  t.after(() => native.close());
+  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
+    timeouts: { connectMs: 5000, firstResponseMs: 5000, idleMs: 40 } });
+  t.after(() => bridge.close());
+  const outcome = await settleWithin(request(bridge.port, LS + 'GetCliModelConfigs'));
+  assert.ok(!outcome.timeout);
+  assert.equal(outcome.value.status, 502);
+  assert.equal(events.filter(([event]) => event === 'forward-timeout').length, 1);
+  assert.deepEqual(events.filter(([event]) => event === 'forward-failed'), [],
+    'the timeout line is the single failure record for the request');
+});

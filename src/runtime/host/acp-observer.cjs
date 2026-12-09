@@ -52,6 +52,7 @@ function installAcpObserver({ nativeMainPath, log = () => {}, onModels, now = Da
 
   const registry = createAcpRegistry(api, { log });
   const records = new Map();
+  let attachSeen = false;
   let disposed = false, responses = 0, last = null, lastUpdate = null;
   let turns = 0, lastTurn = null;
 
@@ -145,7 +146,8 @@ function installAcpObserver({ nativeMainPath, log = () => {}, onModels, now = Da
     attach(connection) {
       if (records.has(connection)) return null;
       wrapConnection(connection);
-      return records.has(connection) ? connection : null;
+      if (records.has(connection)) { attachSeen = true; return connection; }
+      return null;
     },
     detach(connection) {
       const record = records.get(connection);
@@ -160,7 +162,9 @@ function installAcpObserver({ nativeMainPath, log = () => {}, onModels, now = Da
 
   const handle = {
     get status() {
-      return Object.freeze({ state: disposed ? 'disposed' : 'observing', connections: records.size, responses, last, lastUpdate, turns, lastTurn, shadowed: registry.shadowed() });
+      return Object.freeze({ state: disposed ? 'disposed' : 'observing', connections: records.size,
+        attached: attachSeen || records.size > 0,
+        responses, last, lastUpdate, turns, lastTurn, shadowed: registry.shadowed() });
     },
     dispose() {
       if (disposed) return;

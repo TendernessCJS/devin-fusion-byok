@@ -46,6 +46,7 @@ description: "改原生 auth-status 目录写入、GetModelStatuses，或怀疑�
   反方向（会话里还列着我们已停发的条目）**不得提示**：那些条目在 userStatus 层面已不再引用，picker 早就看不到了——
   2026-11-02 首版按「不等即提示」实现，对「重载前启用、重载后停用」误报，把已经生效的事说成还需新对话。
   判据是**数量**不是集合，增删相抵时不提示；观察值未建立（0）时不提示，避免误报。观察器只把数字交给面板，**uid 值不进日志**（`acp-observer.cjs` 顶部禁令）。
+- 面板同时把 ACP 侧按 `ok / bad / unknown` 三态暴露；只有观测面已附着、`unknown` 且我方仍在发模型时才给 `health.acp.pending`（当前会话可能建立于启用之前）与一次性「重载窗口」按钮。仍然不得引入自动重载或 picker 刷新命令。
 - **会话目录是「目录 ∩ 生效中的 f7 白名单」，所以只重载不一定能消掉 drift**：目录重算与三个缓存文件重写不在同一批完成时，
   会话会在新目录 + 旧白名单上求交。实测 2026-11-26：`05:52:10` 目录已 336/327（自有 237），但磁盘白名单仍是 prune 前那份
   （1145 条、自有 255），求交只剩 **180** → 面板报 57；此后 `GetCliTeamSettings` 三次重写把白名单覆盖到 237/237，
@@ -57,3 +58,19 @@ description: "改原生 auth-status 目录写入、GetModelStatuses，或怀疑�
   Sidekick 任一侧属于 BYOK 的 `fusion-*`——包括 `fusion-<native>-sidekick-dfbyok-*`，均由 `isOwnUid` 判定（排除纯官方 fusion-*）。
   **不要**把新增类也写成「即刻更新」——2026-11-02 正是这句误导致使把时序问题当成发布失败查了三轮。
 - 版本范围：以上是 **Devin 3.11.238 / macOS / 本机**的实测，不是无条件的跨版本契约。若官方改变会话建立时的目录读取时机，本条须重新取证。
+
+## ACP 观测面未附着不是会话陈旧（2026-12-03T18:19Z 实测）
+
+活跃宿主可长期只有 `connections: 0` + `acp-attach-missing`、健康 `acp=unknown`，同时 picker 与推理完全正常：既有 connector 在宿主私有 map 里，后安装的 registry 无法枚举。因此面板**不得在未附着时催重载**；`attached=false` 只说明无法观测，不代表模型不可用。自动重载与 picker 刷新命令仍然禁止。
+
+## picker 闸门存储与启用回放（2026-12-04 实测）
+
+- picker 的模型闸门是 sqlite `state.vscdb` ItemTable 里 `windsurfAuthStatus` 的 `userStatusProtoBinaryBase64`；它只由 `windsurfAuth.setAuthStatus` 写入。判定时直接读 store 字节数，并用原始字节中 `dfbyok-` 标记出现次数判断我方条目是否在闸门内（标记计数不是模型数）。
+- 同一宿主 pid 46621：00:21:55Z store JSON 927,917，proto **695,306**、own 标记 **0**（原生-only，picker 空）；00:22:47Z 一次 `auth-status` 重写从 `before 695306/beforeOwn 0` 到 `after 999349/afterOwn 1044`，picker 当即恢复。原生每次送入钩子的输入恒定是 695,306 字节、own 标记 0。
+- 启用时 `authStatus.refresh()` 回放可用的最近输入：回放必须经 `verify` 后的 `augment`，只调用保存下来的原生 `original` 写回，失败关闭；跳过只记 `auth-status-refresh-skipped` 的固定 reason 枚举，payload/apiKey/authorization 不进日志。
+- 权威判据（2026-12-04 起）只有一个：`status === 'ready' && models.length > 0`；`empty`/`unsupported` 是可观测状态而非完备性证明，非权威答复保留既有视图、不清空、不触发退休；`stop()` 复位权威标志并等下一轮权威观测。
+- 启用回放必须等目录同步**首次进入权威状态**（`nativeAuthoritative` 首次为 true，经 `catalogSync.whenAuthoritative()`）后触发；权威不到则超时 15s 记 `auth-status-refresh-skipped {reason:'catalog-not-ready'}` 并放弃，本代不再回放，超时与权威就绪谁先到谁生效。等「首次 sync promise 落地」不够：2026-12-04 实测 backend 冷启动时首次 sync 在激活后 **3ms** 即以 `unavailable`、count 0 快速落空，真正的权威同步 3 秒后才到（`native-sync count 0 → 827`）；按首次落地回放会把 fusion 矩阵未同步回来的半成品写进闸门——输入为原生-only 时防降级守卫不拦（没有收缩），store 从完整 1044 个 own 标记写残到 **324**。多窗口下同批激活的另一窗口完整写（afterOwn 1044）可覆盖救回，单窗口没有这层兜底；更早一轮实测提前 9ms 触发时同因写残。
+- 回放自带防降级守卫：`afterOwn < beforeOwn` 即拒绝并零写入。启用窗口内用户合法删减模型造成的收缩同样不由回放负责；合法收缩只能走常规 `setAuthStatus` 改写路径。
+- **待定项**：00:16:02–00:22:47 之间 store 变回原生-only 却没有 `auth-status` 日志，可能是停用窗口内透传落盘，也可能存在不经过扩展宿主的旁路写路径；下次停用时用前后两次读取的字节数与标记数判定。
+- 落盘读取带**有界重试**：锁/忙错误按 50ms、150ms 各睡一次再试，最坏 200ms、每次激活仅一次、不在用户输入路径；其他错误立即放弃。注意证据分级：`journal_mode=delete` 下的 `database is locked` 只是**合成库复现**（3/3），真机 13/13 次零回放的实测原因其实是 `no-path`——`authStorePath` 只认 Uri 形状而宿主传入判定不成立（修复后从已验证的 `root` 派生）；锁冲突路径至今未在真机观测到，重试是按合成证据保留的防御。`no-capture` 判定**总是携带 store 原因**（`no-path`/`missing`/`locked`/`open-failed`/`invalid-json`/`invalid-shape`/`unreadable`），`enable` 对一切非 ok 回放判定都记 `auth-status-refresh-skipped`（含 `no-capture`，附 `store` 字段）——只有原因字符串进日志，值本身绝不进。
+- 刷新输入**只有落盘 `windsurfAuthStatus` 一个数据源**（2026-12-09 起内存捕获回放已删除）：不存在独立的原生账号身份 API，落盘读取落空时无法判定内存里那份输入属于哪个账号，复活旧代观测到的字节可能把甲账号的 auth 写进乙账号——不可用/locked/missing/形状不符一律跳过（`no-capture` + store 原因），绝不复活。落盘源必须带非空字符串 `apiKey` 与 `userStatusProtoBinaryBase64`、且 `allowedCommandModelConfigsProtoBinaryBase64` 必须是 `undefined | string | string[]`，任一不满足即 fail-closed。写回只经保存的原生 `original`，除 `userStatusProtoBinaryBase64` 外字段原样透传。实测锚点仍是原生输入 695,306 B / 0 标记，我方重写后 999,349 B / 1044 标记（标记计数≠模型数）。`allowedCommandModelConfigsProtoBinaryBase64` 在生产是**字符串数组**（live 实测，长度 2，元素 len 260/248），校验必须是「undefined | string | string[]」，按字符串校验会让 store 源在生产恒不可用（2026-12-04 实测踩中）。

@@ -3,7 +3,7 @@ const { staleFusionUids, staleOwnEntries, augmentCatalog, ownEntriesSignature, i
 const { defaultDir: cliCacheDir, refreshStaleCliCaches } = require('../runtime/host/cli-cache.cjs');
 
 function createCacheSync({ config, catalog, readNativeCatalog, log, publish }) {
-  let cliCacheReport = null, cliCacheDeferred = false, ownShapeSignature, hiddenNativeSignature;
+  let cliCacheReport = null, cliCacheDeferred = false, ownShapeSignature, hiddenNativeSignature, skipSignature;
   // No picker refresh command is wired anywhere: the desktop's ACP reconnect
   // command drops every ACP connection on execution — users see "ACP
   // connection closed" and a window reload follows by ~5-35s (observed
@@ -25,7 +25,10 @@ function createCacheSync({ config, catalog, readNativeCatalog, log, publish }) {
     try {
       if (config().enabled === false) return cliCacheReport;
       const native = readNativeCatalog();
-      const retire = native.status !== 'loading' && native.status !== 'unavailable';
+      // Authority is the catalog sync's own verdict (ready with models), not
+      // a status-string reading: an empty or unsupported answer is observable
+      // but proves nothing about completeness, so it never licenses retirement.
+      const retire = native.authoritative === true;
       if (!retire && !cliCacheDeferred) {
         cliCacheDeferred = true;
         log('cli-cache-deferred', { status: native.status });
@@ -79,14 +82,26 @@ function createCacheSync({ config, catalog, readNativeCatalog, log, publish }) {
         ownShapeSignature = shapeSignature;
         hiddenNativeSignature = hiddenSignature;
       }
-      const summary = { checked: result.checked, refreshed: result.refreshed,
+      const summary = { checked: result.checked, refreshed: result.refreshed, details: result.details || [],
         skipped: result.skipped || [], errors: result.errors || [], coverage: result.coverage };
-      const previous = cliCacheReport && JSON.stringify({ checked: cliCacheReport.checked,
-        refreshed: cliCacheReport.refreshed, skipped: cliCacheReport.skipped,
-        errors: cliCacheReport.errors, coverage: cliCacheReport.coverage });
-      if (force || previous !== JSON.stringify(summary)) cliCacheReport = { at: new Date().toISOString(), ...summary };
-      if (result.refreshed.length) log('cli-cache-refreshed', { files: result.refreshed, force: effectiveForce });
-      for (const skip of result.skipped || []) log('cli-cache-skip', { name: skip.name, reason: skip.reason });
+      // backoffMs is a countdown: it changes on every poll even when nothing
+      // else did, so it must stay out of the comparison and the skip
+      // signature — otherwise a single throttled file restamps the report
+      // (and re-logs the skip) every 3 seconds. The report itself keeps it.
+      const comparableSkips = skips => (skips || []).map(({ backoffMs, ...skip }) => skip);
+      const project = value => ({ checked: value.checked, refreshed: value.refreshed, details: value.details || [],
+        skipped: comparableSkips(value.skipped), errors: value.errors, coverage: value.coverage });
+      const previous = cliCacheReport && JSON.stringify(project(cliCacheReport));
+      if (force || previous !== JSON.stringify(project(summary))) cliCacheReport = { at: new Date().toISOString(), ...summary };
+      if (result.refreshed.length) log('cli-cache-refreshed', { files: result.refreshed, details: result.details, force: effectiveForce });
+      const skips = result.skipped || [];
+      const signature = JSON.stringify(comparableSkips(skips));
+      if (signature !== skipSignature) {
+        skipSignature = signature;
+        for (const skip of skips) log('cli-cache-skip', { name: skip.name, reason: skip.reason,
+          ...(typeof skip.missing === 'number' ? { missing: skip.missing, stale: skip.stale } : {}),
+          ...(typeof skip.backoffMs === 'number' ? { backoffMs: skip.backoffMs } : {}) });
+      }
       for (const error of result.errors || []) log('cli-cache-write-error', { name: error.name, code: error.code });
     } catch (error) { log('cli-cache-check-failed', { code: error?.code || 'unknown' }); }
     return cliCacheReport;

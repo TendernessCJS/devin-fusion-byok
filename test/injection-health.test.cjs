@@ -12,6 +12,8 @@ const healthy = {
     coverage: { dirState: 'ok', supported: 3, legacy: [], unsupported: [] } },
   acpObserved: 2,
   acpOwnModels: 4,
+  acpAttached: true,
+  ownModels: 447,
 };
 const ids = result => result.items.map(item => item.id);
 const stateOf = (result, id) => result.items.find(item => item.id === id)?.state;
@@ -22,6 +24,15 @@ test('every signal ok yields an all-ok verdict with the fixed item order', () =>
   assert.deepEqual(ids(result), ['backend', 'bridge', 'env', 'cache', 'acp']);
   assert.ok(result.items.every(item => item.state === 'ok'));
   assert.ok(result.items.every(item => typeof item.label === 'string' && typeof item.hint === 'string'));
+});
+
+test('a healthy checked cache uses the ok hint key', () => {
+  const keys = [];
+  const result = checkInjectionHealth({ ...healthy, t: key => { keys.push(key); return key; } });
+  const cache = result.items.find(item => item.id === 'cache');
+  assert.equal(cache.state, 'ok');
+  assert.equal(cache.hint, 'health.cache.ok');
+  assert.equal(keys.includes('health.cache.writeFailed'), false);
 });
 
 test('each signal independently reports bad', () => {
@@ -41,6 +52,54 @@ test('each signal independently reports bad', () => {
     checkInjectionHealth({ ...healthy, bridgeState: 'error' }), checkInjectionHealth({ ...healthy, envValue: null })]) {
     assert.equal(bad.ok, false, 'a bad item fails the overall verdict');
   }
+});
+
+test('an unattached acp observer is informational and never asks for a reload', () => {
+  const result = checkInjectionHealth({ ...healthy, acpObserved: 0, acpOwnModels: 0, acpAttached: false, ownModels: 447,
+    t: key => key });
+  const acp = result.items.find(item => item.id === 'acp');
+  assert.equal(acp.state, 'unknown');
+  assert.equal(acp.hint, 'health.acp.unattached');
+  assert.equal(Object.hasOwn(acp, 'action'), false);
+  assert.equal(result.ok, true);
+});
+
+test('an attached acp observer that has not seen a session uses the pending hint and reload action', () => {
+  const result = checkInjectionHealth({ ...healthy, acpObserved: 0, acpOwnModels: 0, acpAttached: true, ownModels: 447,
+    t: key => key });
+  const acp = result.items.find(item => item.id === 'acp');
+  assert.equal(acp.state, 'unknown');
+  assert.equal(acp.hint, 'health.acp.pending');
+  assert.equal(acp.action, 'reload');
+  assert.equal(result.ok, true);
+});
+
+test('an attached acp observer without emitted own models keeps the generic hint and no action', () => {
+  const result = checkInjectionHealth({ ...healthy, acpObserved: 0, acpOwnModels: 0, acpAttached: true, ownModels: 0,
+    t: key => key });
+  const acp = result.items.find(item => item.id === 'acp');
+  assert.equal(acp.state, 'unknown');
+  assert.equal(acp.hint, 'health.acp.hint');
+  assert.equal(Object.hasOwn(acp, 'action'), false);
+});
+
+test('an observed session without own models stays bad, actionable and failing', () => {
+  const result = checkInjectionHealth({ ...healthy, acpObserved: 3, acpOwnModels: 0, ownModels: 5,
+    t: key => key });
+  const acp = result.items.find(item => item.id === 'acp');
+  assert.equal(acp.state, 'bad');
+  assert.equal(acp.hint, 'health.acp.hint');
+  assert.equal(acp.action, 'reload');
+  assert.equal(result.ok, false);
+});
+
+test('an observed session with own models is ok and has no action', () => {
+  const result = checkInjectionHealth({ ...healthy, acpObserved: 3, acpOwnModels: 5, ownModels: 447,
+    t: key => key });
+  const acp = result.items.find(item => item.id === 'acp');
+  assert.equal(acp.state, 'ok');
+  assert.equal(Object.hasOwn(acp, 'action'), false);
+  assert.equal(result.ok, true);
 });
 
 test('unknown states keep the overall verdict ok', () => {
@@ -92,4 +151,22 @@ test('an installed http hook keeps an all-ok verdict', () => {
   const result = checkInjectionHealth({ ...healthy, bridgeHook: 'installed' });
   assert.equal(stateOf(result, 'bridge'), 'ok');
   assert.equal(result.ok, true);
+});
+
+test('an attached observation with zero expected own models reads ok rather than bad', () => {
+  const result = checkInjectionHealth({ ...healthy, acpObserved: 3, acpOwnModels: 0, ownModels: 0,
+    t: key => key });
+  const acp = result.items.find(item => item.id === 'acp');
+  assert.equal(acp.state, 'ok', 'nothing is missing when the catalog expects nothing');
+  assert.equal(Object.hasOwn(acp, 'action'), false, 'zero expectation never asks for a reload');
+  assert.equal(result.ok, true);
+});
+
+test('counts from an unattached observer never read as a proven observation', () => {
+  const result = checkInjectionHealth({ ...healthy, acpObserved: 3, acpOwnModels: 4, acpAttached: false, ownModels: 447,
+    t: key => key });
+  const acp = result.items.find(item => item.id === 'acp');
+  assert.equal(acp.state, 'unknown', 'a stale counter is not evidence');
+  assert.equal(acp.hint, 'health.acp.unattached');
+  assert.equal(Object.hasOwn(acp, 'action'), false);
 });

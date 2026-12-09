@@ -141,7 +141,7 @@ test('an augment failure or empty result leaves the file byte-identical', () => 
       [() => Buffer.alloc(0), 'transform-failed'], [() => 'not-a-buffer', 'augment-failed']]) {
     const result = refreshStaleCliCaches({ dir, expectedUids: OWN, augment });
     assert.equal(result.refreshed.length, 0);
-    assert.deepEqual(result.skipped, [{ name, reason }]);
+    assert.deepEqual(result.skipped, [{ name, reason, missing: 3, stale: 1 }]);
     assert.deepEqual(readCache(dir, name).raw, before.raw, 'file bytes are preserved');
     assert.ok(!fs.existsSync(path.join(dir, name + '.bak')), 'no backup is written on failure');
   }
@@ -158,7 +158,7 @@ test('an augmenter that reports a skip while uids are still missing is not a no-
   // failure behind a successful-looking refresh.
   const reported = refreshStaleCliCaches({ dir, expectedUids: OWN,
     augment: (payload, rpc, report) => { report('shape-unrecognized'); return payload; } });
-  assert.deepEqual(reported.skipped, [{ name, reason: 'shape-unrecognized' }]);
+  assert.deepEqual(reported.skipped, [{ name, reason: 'shape-unrecognized', missing: 2, stale: 0 }]);
   assert.deepEqual(reported.errors, []);
   assert.deepEqual(readCache(dir, name).raw, before.raw, 'the file stays byte-identical');
   // The same report on a payload that already carries every expected uid stays
@@ -166,7 +166,7 @@ test('an augmenter that reports a skip while uids are still missing is not a no-
   writeCache(dir, name, OWN);
   const complete = refreshStaleCliCaches({ dir, expectedUids: OWN, force: true,
     augment: (payload, rpc, report) => { report('shape-unrecognized'); return payload; } });
-  assert.deepEqual(complete.skipped, [{ name, reason: 'no-improvement' }]);
+  assert.deepEqual(complete.skipped, [{ name, reason: 'no-improvement', missing: 0, stale: 0 }]);
 });
 
 test('a bare UserStatus cache is rewritten end to end through the real augmenter', () => {
@@ -241,7 +241,7 @@ test('a cache the CLI refreshed mid-rewrite is left alone instead of clobbered',
     return cat(v(1, 1), m(33, cat([modelEntry('native-1'), modelEntry(OWN[0])])));
   } });
   assert.deepEqual(result.refreshed, []);
-  assert.deepEqual(result.skipped, [{ name, reason: 'concurrent-write' }]);
+  assert.deepEqual(result.skipped, [{ name, reason: 'concurrent-write', missing: 3, stale: 1 }]);
   assert.equal(fs.readFileSync(path.join(dir, name), 'utf8'), newer, 'the fresher payload survives untouched');
   assert.ok(!fs.existsSync(path.join(dir, name + '.bak')), 'nothing is backed up when nothing is written');
   // A forced pass over a file that no longer changes rewrites it normally.
@@ -258,7 +258,7 @@ test('a payload without net uid gain is skipped as no-improvement', () => {
   writeCache(dir, name, [OWN[0], 'native-1']);
   const before = readCache(dir, name);
   const result = refreshStaleCliCaches({ dir, expectedUids: OWN, augment: payload => payload });
-  assert.deepEqual(result.skipped, [{ name, reason: 'no-improvement' }]);
+  assert.deepEqual(result.skipped, [{ name, reason: 'no-improvement', missing: 2, stale: 0 }]);
   assert.deepEqual(readCache(dir, name).raw, before.raw);
 });
 
@@ -282,7 +282,7 @@ test('files without the dfbyok marker and a missing augment are never rewritten'
   const foreignBefore = readCache(dir, foreign), ownBefore = readCache(dir, own);
   const result = refreshStaleCliCaches({ dir, expectedUids: OWN });
   assert.deepEqual(result.refreshed, []);
-  assert.deepEqual(result.skipped, [{ name: own, reason: 'unsupported' }]);
+  assert.deepEqual(result.skipped, [{ name: own, reason: 'unsupported', missing: 3, stale: 1 }]);
   assert.deepEqual(readCache(dir, foreign).raw, foreignBefore.raw);
   assert.deepEqual(readCache(dir, own).raw, ownBefore.raw);
 });
@@ -346,9 +346,9 @@ test('a forced refresh still refuses to lose an expected uid or write identical 
   writeCache(dir, name, [...OWN, 'native-1']);
   const before = readCache(dir, name);
   assert.deepEqual(refreshStaleCliCaches({ dir, expectedUids: OWN, force: true, augment: () => cat(v(1, 1), m(33, modelEntry(OWN[0]))) }).skipped,
-    [{ name, reason: 'no-improvement' }]);
+    [{ name, reason: 'no-improvement', missing: 0, stale: 0 }]);
   assert.deepEqual(refreshStaleCliCaches({ dir, expectedUids: OWN, force: true, augment: payload => payload }).skipped,
-    [{ name, reason: 'no-improvement' }]);
+    [{ name, reason: 'no-improvement', missing: 0, stale: 0 }]);
   assert.deepEqual(readCache(dir, name).raw, before.raw);
   assert.ok(!fs.existsSync(path.join(dir, name + '.bak')), 'no backup is written when nothing changed');
 });
@@ -358,7 +358,7 @@ test('force never touches files without the marker or an unusable augment', () =
   const foreign = 'model_configs_v5.cccccccccccccccc.bin', own = 'team_settings.dddddddddddddddd.bin';
   writeCache(dir, foreign, ['native-only']);
   writeCache(dir, own, ['dfbyok-old-uid']);
-  assert.deepEqual(refreshStaleCliCaches({ dir, expectedUids: OWN, force: true }).skipped, [{ name: own, reason: 'unsupported' }]);
+  assert.deepEqual(refreshStaleCliCaches({ dir, expectedUids: OWN, force: true }).skipped, [{ name: own, reason: 'unsupported', missing: 3, stale: 1 }]);
   assert.deepEqual(readCache(dir, foreign).raw, readCache(dir, foreign).raw);
   assert.equal(fs.existsSync(path.join(dir, own + '.bak')), false);
 });
@@ -573,7 +573,7 @@ test('a second forced refresh of a rewritten v6 cache reports no-improvement', (
   const augment = payload => Buffer.concat([payload, modelEntry('dfbyok-extra')]);
   assert.deepEqual(refreshStaleCliCaches({ dir, expectedUids: OWN, force: true, augment }).refreshed, [name]);
   const again = refreshStaleCliCaches({ dir, expectedUids: OWN, force: true, augment: payload => payload });
-  assert.deepEqual(again.skipped, [{ name, reason: 'no-improvement' }]);
+  assert.deepEqual(again.skipped, [{ name, reason: 'no-improvement', missing: 0, stale: 1 }]);
   assert.deepEqual(again.refreshed, []);
 });
 
@@ -868,4 +868,184 @@ test('refresh preserves all uids while cold and restores the matrix when authori
   const beforeForeign = readCache(dir, foreign).raw;
   res = run(ready, true);
   assert.deepEqual(readCache(dir, foreign).raw, beforeForeign, 'no BYOK marker, no rewrite');
+});
+
+// Churn-guard fixture: the foreign writer is simulated by restoring the
+// pre-rewrite bytes between passes, so every poll sees the same work again.
+const churnSetup = () => {
+  const dir = tmpdir();
+  const name = 'team_settings.cccccccccccccccc.bin';
+  writeCache(dir, name, ['dfbyok-old-uid']);
+  const original = readCache(dir, name).raw;
+  let reverts = 0;
+  // The foreign writer re-stamps `fetched_at_secs` on every cycle — the guard
+  // must still recognise the identical augmented payload underneath.
+  const revert = () => {
+    const envelope = JSON.parse(original.toString('utf8'));
+    envelope.fetched_at_secs = 1 + (++reverts);
+    fs.writeFileSync(path.join(dir, name), JSON.stringify(envelope));
+  };
+  const augment = payload => Buffer.concat([payload, ...OWN.map(uid => s(7, uid))]);
+  return { dir, name, original, revert, augment };
+};
+
+test('three identical rewrites arm the churn backoff and the fourth pass skips the file untouched', () => {
+  const { dir, name, revert, augment } = churnSetup();
+  const file = path.join(dir, name);
+  const now = 1000000;
+  for (let round = 1; round <= 3; round++) {
+    const result = refreshStaleCliCaches({ dir, expectedUids: OWN, augment, now: () => now });
+    assert.deepEqual(result.refreshed, [name], 'write ' + round + ' lands');
+    revert();
+  }
+  const beforeBytes = fs.readFileSync(file);
+  const fourth = refreshStaleCliCaches({ dir, expectedUids: OWN, augment, now: () => now });
+  assert.deepEqual(fourth.refreshed, [], 'the fourth identical attempt inside the window is suppressed');
+  const skip = fourth.skipped.find(entry => entry.name === name);
+  assert.equal(skip.reason, 'churn-backoff');
+  assert.equal(skip.missing, 3, 'the skip keeps the outstanding work counts');
+  assert.equal(skip.stale, 1);
+  assert.equal(skip.backoffMs, 300000, 'the first backoff level is five minutes');
+  assert.ok(fs.readFileSync(file).equals(beforeBytes), 'the file is byte-identical after the suppressed pass');
+});
+
+test('the backoff expires after five minutes and a different payload resets the counter', () => {
+  const { dir, name, revert, augment } = churnSetup();
+  const t0 = 2000000;
+  for (let round = 1; round <= 3; round++) {
+    refreshStaleCliCaches({ dir, expectedUids: OWN, augment, now: () => t0 });
+    revert();
+  }
+  assert.deepEqual(refreshStaleCliCaches({ dir, expectedUids: OWN, augment, now: () => t0 + 1000 }).refreshed, [],
+    'still inside the window');
+  // The catalog legitimately changes while backed off. Once the window lapses
+  // the next attempt writes the *different* payload, which is progress rather
+  // than futility: the record resets instead of re-arming the backoff.
+  const richer = payload => Buffer.concat([payload, ...OWN.map(uid => s(7, uid)), s(7, 'dfbyok-provider-aaaa-model-z-4444')]);
+  const grown = [...OWN, 'dfbyok-provider-aaaa-model-z-4444'];
+  const expired = refreshStaleCliCaches({ dir, expectedUids: grown, augment: richer, now: () => t0 + 300001 });
+  assert.deepEqual(expired.refreshed, [name], 'one more attempt is allowed once the window lapses');
+  revert();
+  const followUp = refreshStaleCliCaches({ dir, expectedUids: grown, augment: richer, now: () => t0 + 300002 });
+  assert.deepEqual(followUp.refreshed, [name], 'the reset record does not carry the old futility count');
+  revert();
+  const third = refreshStaleCliCaches({ dir, expectedUids: grown, augment: richer, now: () => t0 + 300003 });
+  assert.deepEqual(third.refreshed, [name], 'two identical writes after the reset still do not trip the guard');
+});
+
+test('a changed payload writes immediately inside the active window and restarts the count', () => {
+  const { dir, name, revert, augment } = churnSetup();
+  const t0 = 4000000;
+  for (let round = 1; round <= 3; round++) {
+    refreshStaleCliCaches({ dir, expectedUids: OWN, augment, now: () => t0 });
+    revert();
+  }
+  assert.deepEqual(refreshStaleCliCaches({ dir, expectedUids: OWN, augment, now: () => t0 + 1000 }).refreshed, [],
+    'the identical fourth attempt is suppressed inside the window');
+  // The catalog legitimately grows while the backoff is still active: the
+  // comparison is against the augmented payload, so new output is progress
+  // and must not be throttled.
+  const richer = payload => Buffer.concat([payload, ...OWN.map(uid => s(7, uid)), s(7, 'dfbyok-provider-aaaa-model-z-4444')]);
+  const grown = [...OWN, 'dfbyok-provider-aaaa-model-z-4444'];
+  const changed = refreshStaleCliCaches({ dir, expectedUids: grown, augment: richer, now: () => t0 + 2000 });
+  assert.deepEqual(changed.refreshed, [name], 'a different payload writes at once even inside the window');
+  revert();
+  for (let round = 1; round <= 2; round++) {
+    const follow = refreshStaleCliCaches({ dir, expectedUids: grown, augment: richer, now: () => t0 + 2000 + round });
+    assert.deepEqual(follow.refreshed, [name], 'write ' + round + ' after the reset lands — the old futility count is gone');
+    revert();
+  }
+  const suppressed = refreshStaleCliCaches({ dir, expectedUids: grown, augment: richer, now: () => t0 + 2011 });
+  assert.deepEqual(suppressed.refreshed, [], 'the next identical write of the new streak is suppressed once it re-arms');
+  assert.equal(suppressed.skipped.find(entry => entry.name === name)?.reason, 'churn-backoff');
+});
+
+test('force bypasses the churn backoff without clearing it', () => {
+  const { dir, name, revert, augment } = churnSetup();
+  const t0 = 3000000;
+  for (let round = 1; round <= 3; round++) {
+    refreshStaleCliCaches({ dir, expectedUids: OWN, augment, now: () => t0 });
+    revert();
+  }
+  const forced = refreshStaleCliCaches({ dir, expectedUids: OWN, augment, force: true, now: () => t0 + 1000 });
+  assert.deepEqual(forced.refreshed, [name], 'the panel button is never throttled');
+  revert();
+  const unforced = refreshStaleCliCaches({ dir, expectedUids: OWN, augment, now: () => t0 + 2000 });
+  assert.deepEqual(unforced.refreshed, [], 'the backoff itself survives the forced write');
+  assert.equal(unforced.skipped.find(entry => entry.name === name)?.reason, 'churn-backoff');
+});
+
+test('refreshed files report per-file missing and stale counts in details', () => {
+  const dir = tmpdir();
+  const name = 'team_settings.dddddddddddddddd.bin';
+  writeCache(dir, name, ['dfbyok-old-uid']);
+  const result = refreshStaleCliCaches({ dir, expectedUids: OWN,
+    augment: payload => Buffer.concat([payload, ...OWN.map(uid => s(7, uid))]) });
+  assert.deepEqual(result.details, [{ name, missing: 3, stale: 1, injected: 3 }],
+    'details carries the work the rewrite performed, counts only');
+  const idle = refreshStaleCliCaches({ dir, expectedUids: OWN,
+    augment: payload => payload });
+  assert.deepEqual(idle.details, [], 'files that were not rewritten do not appear');
+});
+
+test('the churn backoff grows exponentially and caps at thirty minutes', () => {
+  const { dir, name, revert, augment } = churnSetup();
+  let clock = 5000000;
+  const now = () => clock;
+  const pass = () => {
+    const result = refreshStaleCliCaches({ dir, expectedUids: OWN, augment, now });
+    revert();
+    return result;
+  };
+  const backoffOf = result => result.skipped.find(entry => entry.name === name)?.backoffMs;
+  // Three identical writes arm level 1 (5 minutes).
+  for (let round = 1; round <= 3; round++) assert.deepEqual(pass().refreshed, [name]);
+  assert.equal(backoffOf(pass()), 300000, 'level 1 is five minutes');
+  // Each identical write after a lapsed window escalates one level.
+  clock += 300001;
+  assert.deepEqual(pass().refreshed, [name], 'the lapsed window allows exactly one more attempt');
+  assert.equal(backoffOf(pass()), 600000, 'level 2 is ten minutes');
+  clock += 600001;
+  pass();
+  assert.equal(backoffOf(pass()), 1200000, 'level 3 is twenty minutes');
+  clock += 1200001;
+  pass();
+  assert.equal(backoffOf(pass()), 1800000, 'level 4 hits the thirty-minute cap');
+  clock += 1800001;
+  pass();
+  assert.equal(backoffOf(pass()), 1800000, 'level 5 stays capped');
+});
+
+test('a converged file drops its churn record, so later drift starts from scratch', () => {
+  // Unlike the churn fixture this file is genuinely convergent: it starts
+  // with one expected uid and no stale entries, so the additive write leaves
+  // nothing missing and nothing stale behind.
+  const dir = tmpdir();
+  const name = 'team_settings.eeeeeeeeeeeeeeee.bin';
+  writeCache(dir, name, [OWN[0]]);
+  const original = readCache(dir, name).raw;
+  const revert = () => fs.writeFileSync(path.join(dir, name), original);
+  const augment = payload => Buffer.concat([payload, ...OWN.slice(1).map(uid => s(7, uid))]);
+  const clock = 7000000;
+  const now = () => clock;
+  // Arm the backoff with three identical writes.
+  for (let round = 1; round <= 3; round++) {
+    refreshStaleCliCaches({ dir, expectedUids: OWN, augment, now });
+    revert();
+  }
+  assert.equal(refreshStaleCliCaches({ dir, expectedUids: OWN, augment, now }).skipped
+    .find(entry => entry.name === name)?.reason, 'churn-backoff', 'backoff is armed');
+  // Let the window lapse and write once more — this time leaving the written
+  // file on disk, so the next pass finds no missing or stale uids and the
+  // record must be dropped even though the rewrite re-armed a fresh backoff.
+  const lapse = refreshStaleCliCaches({ dir, expectedUids: OWN, augment, now: () => clock + 300001 });
+  assert.deepEqual(lapse.refreshed, [name]);
+  const converged = refreshStaleCliCaches({ dir, expectedUids: OWN, augment, now: () => clock + 300002 });
+  assert.deepEqual(converged.refreshed, [], 'nothing to rewrite on a converged file');
+  assert.deepEqual(converged.skipped, [], 'a converged file is not even a skip');
+  // The foreign writer reverts again — the rewrite must land immediately,
+  // inside what would have been the surviving backoff window.
+  revert();
+  const drifted = refreshStaleCliCaches({ dir, expectedUids: OWN, augment, now });
+  assert.deepEqual(drifted.refreshed, [name], 'convergence cleared the backoff completely');
 });

@@ -160,6 +160,6 @@ test('a runtime session exposes only queries and returns copies', () => {
   assert.equal(session.nativeContract(), null);
   const observed = session.acpObservation();
   observed.seq = 99; observed.ownModels = 99;
-  assert.deepEqual(session.acpObservation(), { seq: 0, ownModels: 0 },
+  assert.deepEqual(session.acpObservation(), { seq: 0, ownModels: 0, attached: false },
     'mutating a returned snapshot cannot reach the session state');
 });

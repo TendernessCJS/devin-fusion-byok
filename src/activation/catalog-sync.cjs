@@ -11,6 +11,13 @@ function createCatalogSync({ root, config, lifecycleView, log, onChange, pushInt
   let nativeAllowedMode = 'restricted', nativeAllowedEmptyStreak = 0;
   let nativeAllowedObserved = false, nativeAllowedDiverged = false;
   let nativeCatalogStatus = 'loading', nativeAuthoritative = false;
+  // Waiters for the first flip into an authoritative state. The first settled
+  // refresh() promise is not that signal: a cold backend answers within
+  // milliseconds with status 'unavailable' and count 0 (measured 2026-12-04),
+  // so anything keyed on "the first sync landed" can still observe a half-built
+  // catalog. These resolve exactly once, at the flip; stop() leaves them
+  // pending (callers carry their own timeout).
+  const authoritativeWaiters = [];
   let nativeRevision = 0, lastPushedRevision = 0, nativeSyncSize = -1;
   let nativePushStale = false;
   let pushTimer, lastPushAt = 0;
@@ -38,7 +45,9 @@ function createCatalogSync({ root, config, lifecycleView, log, onChange, pushInt
     pushToBackend();
     return published;
   };
-  const markUnsupported = () => { nativeCatalogStatus = 'unsupported'; };
+  // Unsupported is a statement about the channel, not about completeness:
+  // it must also drop any authority a previous ready answer established.
+  const markUnsupported = () => { nativeCatalogStatus = 'unsupported'; nativeAuthoritative = false; };
   const pushToBackend = () => {
     if (!lifecycleView.isLive() || pushTimer !== undefined) return;
     // Nothing to offer yet: an empty payload must not advance the pushed
@@ -81,51 +90,21 @@ function createCatalogSync({ root, config, lifecycleView, log, onChange, pushInt
       // The first transition into an authoritative state must bump the
       // revision even when the models are identical: the activation-time cache
       // check ran additive-only before this point, and the owed retirement
-      // has to be triggered exactly once when authority arrives.
-      const authoritative = result.status === 'ready' || result.status === 'empty' || result.status === 'unsupported';
+      // has to be triggered exactly once when authority arrives. Under the v1
+      // endpoint a nonempty ready answer is the strongest available signal.
+      // An empty or unsupported status stays observable but cannot authorize
+      // retirement.
+      const authoritative = result.status === 'ready' && result.models.length > 0;
       const authorityFlip = authoritative && nativeAuthoritative !== true;
       nativeAuthoritative = authoritative;
-      // A failed read is not an empty catalog. Rebuilding from an unavailable
-      // answer publishes 0 entries for as long as a backend swap takes
-      // (measured 12s across a source-identity change), which the picker and
-      // the status bar render as "no models". Only an authoritative answer
-      // (ready/empty/unsupported) may replace the view; the entries at risk are
-      // the backend-sourced ones, since locally observed ones are re-added below.
-      if (result.status === 'unavailable' && nativeModels.size) {
-        log('native-refresh-retained', { status: result.status, count: nativeModels.size });
-        await commit({ bumpRevision: authorityFlip });
-        return;
-      }
-      // A refresh rebuilds the merged view from scratch, so the revision bump
-      // needs a content comparison against the previous map — same
-      // JSON.stringify yardstick observeModels already uses.
-      const previousByUid = new Map([...nativeModels].map(([uid, entry]) => [uid, JSON.stringify(entry)]));
-      nativeModels.clear();
-      // Both channels observe the same upstream catalog from different sides —
-      // the backend sees the CLI's traffic, this host sees the native
-      // extension's — and their copies are not equally complete. Merge instead
-      // of letting the last one win: a dimension-less copy makes every native
-      // Sidekick unresolvable and the mirrored combinations vanish.
-      for (const entry of observed.values()) nativeModels.set(entry.uid, entry);
-      // Uids this host observed itself are decided by the host copy: the
-      // backend's older entry must not downgrade label/disabled. Backend-only
-      // entries are adopted with the backend copy as incoming, so fields the
-      // host never saw (kind/familyUid/sources) are still carried.
-      for (const entry of result.models) {
-        const prior = nativeModels.get(entry.uid);
-        nativeModels.set(entry.uid, observed.has(entry.uid) ? mergeNativeEntry(entry, prior) : mergeNativeEntry(prior, entry));
-      }
-      let changed = authorityFlip || nativeModels.size !== previousByUid.size;
-      if (!changed) {
-        for (const [uid, entry] of nativeModels) {
-          if (previousByUid.get(uid) !== JSON.stringify(entry)) { changed = true; break; }
-        }
-      }
       // Once this host has an authoritative allowlist (its own observation, or
       // one cold-start adoption below), a backend echo is advisory only: an
       // older copy must not roll the set back. A mismatch is logged once per
       // divergence spell; an empty echo additionally means the backend lost the
-      // list, which arms a forced repush.
+      // list, which arms a forced repush. The echo is processed before the
+      // view decision: the allowlist channel is independent of catalog
+      // completeness, so a retained view must not skip it.
+      let changed = false;
       if (Array.isArray(result.allowedUids)) {
         const echoMode = result.allowedMode === 'unrestricted' ? 'unrestricted' : 'restricted';
         const next = new Set(result.allowedUids);
@@ -154,7 +133,47 @@ function createCatalogSync({ root, config, lifecycleView, log, onChange, pushInt
           nativeAllowedObserved = true;
         }
       }
-      await commit({ bumpRevision: changed });
+      // A non-authoritative answer is not an empty catalog. Rebuilding from
+      // one publishes 0 entries for as long as a backend swap takes (measured
+      // 12s across a source-identity change), which the picker and the status
+      // bar render as "no models". Only an authoritative answer may replace
+      // the view; the entries at risk are the backend-sourced ones, since
+      // locally observed ones are re-added below.
+      if (!authoritative && nativeModels.size) {
+        log('native-refresh-retained', { status: result.status, count: nativeModels.size });
+        await commit({ bumpRevision: changed });
+        return;
+      }
+      // A refresh rebuilds the merged view from scratch, so the revision bump
+      // needs a content comparison against the previous map — same
+      // JSON.stringify yardstick observeModels already uses.
+      const previousByUid = new Map([...nativeModels].map(([uid, entry]) => [uid, JSON.stringify(entry)]));
+      nativeModels.clear();
+      // Both channels observe the same upstream catalog from different sides —
+      // the backend sees the CLI's traffic, this host sees the native
+      // extension's — and their copies are not equally complete. Merge instead
+      // of letting the last one win: a dimension-less copy makes every native
+      // Sidekick unresolvable and the mirrored combinations vanish.
+      for (const entry of observed.values()) nativeModels.set(entry.uid, entry);
+      // Uids this host observed itself are decided by the host copy: the
+      // backend's older entry must not downgrade label/disabled. Backend-only
+      // entries are adopted with the backend copy as incoming, so fields the
+      // host never saw (kind/familyUid/sources) are still carried.
+      for (const entry of result.models) {
+        const prior = nativeModels.get(entry.uid);
+        nativeModels.set(entry.uid, observed.has(entry.uid) ? mergeNativeEntry(entry, prior) : mergeNativeEntry(prior, entry));
+      }
+      changed = changed || authorityFlip || nativeModels.size !== previousByUid.size;
+      if (!changed) {
+        for (const [uid, entry] of nativeModels) {
+          if (previousByUid.get(uid) !== JSON.stringify(entry)) { changed = true; break; }
+        }
+      }
+      const published = commit({ bumpRevision: changed });
+      // Release replay waiters after the merged view is in place, without
+      // waiting for the asynchronous panel publication.
+      if (authorityFlip) while (authoritativeWaiters.length) authoritativeWaiters.shift()();
+      await published;
     })().finally(() => { if (syncAbort === abort) { syncAbort = undefined; syncPending = undefined; } });
     return syncPending;
   };
@@ -167,6 +186,11 @@ function createCatalogSync({ root, config, lifecycleView, log, onChange, pushInt
     clearInterval(syncTimer); syncTimer = undefined;
     syncAbort?.abort(); syncAbort = undefined; syncPending = undefined;
     if (pushTimer !== undefined) { clearTimeout(pushTimer); pushTimer = undefined; }
+    // A re-enabled generation must wait for its own fresh authoritative
+    // observation instead of inheriting this one's verdict. The published
+    // model snapshot itself is retained for rendering.
+    nativeAuthoritative = false;
+    nativeCatalogStatus = 'loading';
   };
   const observeAllowed = observation => {
     if (!lifecycleView.isLive()) return;
@@ -215,12 +239,17 @@ function createCatalogSync({ root, config, lifecycleView, log, onChange, pushInt
     }
     if (changed && !lifecycleView.isDisposed()) try { void commit({ bumpRevision: true }); } catch {}
   };
+  // Never rejects: a stopped sync simply leaves the promise pending, and the
+  // caller's own timeout decides how long authority is worth waiting for.
+  const whenAuthoritative = () => nativeAuthoritative === true
+    ? Promise.resolve()
+    : new Promise(resolve => { authoritativeWaiters.push(resolve); });
   const read = () => ({ models: structuredClone([...nativeModels.values()]), allowedUids: new Set(nativeAllowedUids),
-    allowedMode: nativeAllowedMode, status: nativeCatalogStatus });
+    allowedMode: nativeAllowedMode, status: nativeCatalogStatus, authoritative: nativeAuthoritative });
   const diagnostics = () => ({ revision: nativeRevision, lastPushedRevision, pushStale: nativePushStale,
     authoritative: nativeAuthoritative, syncSize: nativeSyncSize,
     allowedObserved: nativeAllowedObserved, allowedDiverged: nativeAllowedDiverged, emptyStreak: nativeAllowedEmptyStreak });
-  return { read, observeModels, observeAllowed, refresh, markUnsupported, start, stop, diagnostics };
+  return { read, observeModels, observeAllowed, refresh, markUnsupported, start, stop, diagnostics, whenAuthoritative };
 }
 
 module.exports = { createCatalogSync };

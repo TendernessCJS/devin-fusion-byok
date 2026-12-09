@@ -236,6 +236,42 @@ test('a connector attached before the probe fires does not report, even after it
   assert.equal(logs.filter(entry => entry.event === 'acp-attach-missing').length, 0);
 });
 
+test('an activation without its own attachment reports even when a previous activation attached', () => {
+  const f = fixture();
+  const logs = [];
+  const probes = [];
+  const scheduler = { setTimeout(fn, ms) { probes.push({ fn, ms }); return { unref() {} }; } };
+  const registry = createAcpRegistry(f.api, { log: (event, data) => logs.push({ event, data }), scheduler });
+
+  const first = registry.addLayer({ id: 'first-active', attach(target) { return target; }, detach() {} });
+  assert.equal(probes.length, 1);
+  f.api.registerConnection(f.connector);
+  first.remove();
+  assert.equal(f.api.registerConnection, f.originalRegister);
+
+  const second = registry.addLayer({ id: 'second-silent', attach() { return null; }, detach() {} });
+  assert.equal(probes.length, 2, 'the next activation arms a fresh probe');
+  probes[1].fn();
+  assert.equal(logs.filter(entry => entry.event === 'acp-attach-missing').length, 1);
+  probes[0].fn();
+  assert.equal(logs.filter(entry => entry.event === 'acp-attach-missing').length, 1,
+    'the stale probe from the removed activation stays inert');
+  second.remove();
+});
+
+test('an attachment after the current activation baseline suppresses its probe', () => {
+  const f = fixture();
+  const logs = [];
+  const probes = [];
+  const scheduler = { setTimeout(fn, ms) { probes.push({ fn, ms }); return { unref() {} }; } };
+  const registry = createAcpRegistry(f.api, { log: (event, data) => logs.push({ event, data }), scheduler });
+  const layer = registry.addLayer({ id: 'current-active', attach(target) { return target; }, detach() {} });
+  f.api.registerConnection(f.connector);
+  probes[0].fn();
+  assert.equal(logs.filter(entry => entry.event === 'acp-attach-missing').length, 0);
+  layer.remove();
+});
+
 test('updateConnection dispatches to layer update hooks and unwrap restores it', () => {
   const events = [];
   const api = {
@@ -257,6 +293,24 @@ test('updateConnection dispatches to layer update hooks and unwrap restores it',
   assert.equal(api.updateConnection, originalUpdate, 'unwrapping the last layer restores updateConnection');
   api.updateConnection('conn-b', { status: 'disconnected' });
   assert.deepEqual(updates.length, 1, 'a removed layer stops receiving updates');
+});
+
+test('removing and re-adding the last layer restores then re-wraps updateConnection', () => {
+  const api = {
+    registerConnection() { return { dispose() {} }; },
+    updateConnection() {},
+  };
+  const originalUpdate = api.updateConnection;
+  const registry = createAcpRegistry(api);
+  const makeLayer = id => registry.addLayer({ id, attach() { return null; }, detach() {} });
+  const first = makeLayer('remote-aware');
+  assert.notEqual(api.updateConnection, originalUpdate);
+  first.remove();
+  assert.equal(api.updateConnection, originalUpdate, 'remove restores the original updateConnection');
+  const second = makeLayer('remote-aware');
+  assert.notEqual(api.updateConnection, originalUpdate, 're-adding a layer re-wraps updateConnection');
+  second.remove();
+  assert.equal(api.updateConnection, originalUpdate);
 });
 
 test('an api without updateConnection installs and unwraps unchanged', () => {

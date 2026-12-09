@@ -197,10 +197,10 @@ async function startBackend({ root, port = PORT, log = () => {}, drainTimeoutMs 
   const onAllowedUids = observation => {
     const mode = observation?.kind === 'unrestricted' ? 'unrestricted' : 'restricted';
     const next = normalizeAllowedUids(observation?.uids || []);
-    if (mode === 'restricted' && !next.length) return;
     // A confirmed submission (control POST, or a debounced raw verdict below)
     // always resets the raw streak, even when it changes nothing.
     allowedEmptyStreak = 0;
+    if (mode === 'restricted' && !next.length) return;
     if (mode === allowedMode && next.length === allowedUids.size && next.every(uid => allowedUids.has(uid))) return;
     allowedMode = mode;
     allowedUids.clear();
@@ -409,6 +409,12 @@ async function startBackend({ root, port = PORT, log = () => {}, drainTimeoutMs 
     }).finally(() => { handlerSettled = true; release(); });
   });
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });
+  // A net.Server async error with no listener is an uncaught exception and
+  // kills the process silently — measured 2026-12-09 as the likely cause of a
+  // backend dying with nothing but `ready` in runtime.log. The permanent
+  // handlers below make the death observable instead of invisible.
+  server.on('error', error => log('server-error', { code: error?.code || 'unknown' }));
+  server.on('close', () => log('server-closed', { draining }));
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   const stateFile = controlFile(root), temporary = stateFile + '.' + instanceId;
   try {
@@ -418,6 +424,7 @@ async function startBackend({ root, port = PORT, log = () => {}, drainTimeoutMs 
   function close() {
     if (closing) return closing;
     draining = true;
+    log('stopping', { activeRequests });
     closing = (async () => {
       flushNativeCache();
       if (!await waitForDrain(drainTimeoutMs)) log('drain-timeout', { activeRequests });
@@ -457,7 +464,7 @@ async function startBackend({ root, port = PORT, log = () => {}, drainTimeoutMs 
     return closing;
   }
   log('ready', { port: server.address().port, version: VERSION });
-  return { port: server.address().port, close, stopped };
+  return { port: server.address().port, close, stopped, server };
 }
 if (require.main === module) {
   const root = process.argv[2];
@@ -469,6 +476,15 @@ if (require.main === module) {
       fs.appendFileSync(logFile, JSON.stringify({ time: new Date().toISOString(), event, ...data }) + '\n', { mode: 0o600 });
     } catch {}
   };
+  // Death forensics: only codes/names/enums may be logged — never message
+  // text, which can carry request fragments or credentials.
+  process.on('uncaughtException', error => {
+    log('uncaught-exception', { code: error?.code || 'unknown', name: error?.name || 'Error' });
+    process.exit(1);
+  });
+  process.on('unhandledRejection', reason => log('unhandled-rejection', { code: reason?.code || 'unknown' }));
+  process.on('exit', code => log('process-exit', { code }));
+  process.on('SIGHUP', () => log('signal', { name: 'SIGHUP' }));
   startBackend({ root, log }).then(backend => {
     backend.stopped.then(() => process.exit(0));
     for (const name of ['SIGTERM', 'SIGINT']) process.on(name, () => backend.close().then(() => process.exit(0)));

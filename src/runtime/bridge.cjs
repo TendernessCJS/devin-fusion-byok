@@ -124,17 +124,42 @@ function forward(request, response, target, { body, rpc = target.pathname, getCa
     clearTimeout(bodyTimer);
     bodyTimer = setTimeout(() => timedOut('body'), bodyLimit);
   };
-  const timedOut = phase => { try { log('forward-timeout', { phase, rpc: rpc.split('/').pop() }); } catch {} fail(); };
+  // Failure observability, added 2026-12-09 after a live egress outage read as
+  // "the backend died": upstream failures used to write a bare 502 with zero
+  // log lines. Exactly one failure event per request — a timeout already logs
+  // `forward-timeout`, so `fail` stays quiet once that line exists. Only
+  // enums and error codes are logged, never messages or payload fragments.
+  let failed = false, timeoutLogged = false, lastErrorCode = null, connected = false;
+  const captureError = error => { if (typeof error?.code === 'string') lastErrorCode = error.code; };
+  const failurePhase = () => {
+    if (!connected) return 'connect';
+    if (!incoming) return 'headers';
+    return response.headersSent ? 'stream' : 'body';
+  };
+  const timedOut = phase => {
+    timeoutLogged = true;
+    try { log('forward-timeout', { phase, rpc: rpc.split('/').pop() }); } catch {}
+    fail();
+  };
   let incoming;
-  const fail = () => {
+  const fail = phase => {
     notifyAllowed(null);
     stop();
     incoming?.destroy();
     outbound?.destroy();
+    if (failed) return;
+    failed = true;
     if (response.destroyed || response.writableFinished) return;
+    if (!timeoutLogged) {
+      const settled = typeof phase === 'string' ? phase : failurePhase();
+      try { log('forward-failed', { phase: settled, rpc: rpc.split('/').pop(), code: lastErrorCode || 'unknown' }); } catch {}
+    }
+    // Headers already flushed to the client means the response can no longer
+    // become a clean 502: destroying it is what surfaces the truncation.
     if (response.headersSent) response.destroy();
     else { response.writeHead(502); response.end(); }
   };
+  const failOnError = error => { captureError(error); fail(); };
   const headers = { ...request.headers, host: target.host };
   delete headers['proxy-connection'];
   // Proxy credentials authenticate to the CONNECT hop only; a client-supplied
@@ -165,7 +190,7 @@ function forward(request, response, target, { body, rpc = target.pathname, getCa
     upstream.on('end', () => { upstreamEnded = true; clearTimeout(bodyTimer); });
     response.on('drain', onDrain);
     response.on('finish', onFinish);
-    upstream.on('error', fail);
+    upstream.on('error', failOnError);
     upstream.on('aborted', fail);
     upstream.on('close', () => { upstreamDone(); if (!upstream.complete) fail(); });
     if (!CATALOG.test(rpc) || upstream.statusCode !== 200 || !getCatalog) {
@@ -211,15 +236,15 @@ function forward(request, response, target, { body, rpc = target.pathname, getCa
   outbound.on('socket', socket => {
     if (stopped) { socket.destroy?.(); return; }
     connectSocket = socket;
-    connectListener = () => { connectListener = null; clearTimeout(connectTimer); };
+    connectListener = () => { connectListener = null; connected = true; clearTimeout(connectTimer); };
     const established = socket.connecting === false && (secure ? socket.authorized === true || outbound.reusedSocket === true : true);
     if (established) connectListener();
     else socket.once(secure ? 'secureConnect' : 'connect', connectListener);
   });
-  outbound.on('error', fail);
-  request.on('error', fail);
+  outbound.on('error', failOnError);
+  request.on('error', failOnError);
   request.on('aborted', fail);
-  response.on('error', fail);
+  response.on('error', failOnError);
   response.on('close', () => { stop(); if (!response.writableFinished) { notifyAllowed(null); incoming?.destroy(); outbound.destroy(); } });
   connectTimer = setTimeout(() => timedOut('connect'), limits.connect);
   headersTimer = setTimeout(() => timedOut('headers'), limits.headers);

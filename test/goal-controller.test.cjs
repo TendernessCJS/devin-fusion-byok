@@ -346,13 +346,24 @@ test('a manual user prompt invalidates the run and pauses the goal', async t => 
   assert.equal(h.scheduler.pending(), 0);
 });
 
-test('permission and session-inactive interruptions pause the goal', async t => {
-  for (const reason of ['permission', 'session-inactive']) {
-    const h = await started(t);
-    h.emit({ sessionId: 'session-1', type: 'interrupted', reason });
-    assert.equal(h.goal().status, 'paused');
-    assert.equal(h.scheduler.pending(), 0);
-  }
+test('permission is observed without pausing, while session-inactive still pauses the goal', async t => {
+  const h = await started(t);
+  const run = activeRun(h);
+  // The transport treats a permission popup as diagnostic-only, so no
+  // `interrupted` event reaches the controller and the original run stays live.
+  assert.equal(h.goal().status, 'active');
+  assert.equal(h.goal().activeRun, run);
+  assert.equal(h.report(h.tokenOf(), { status: 'progress', evidence: 'continued after approval' }).ok, true);
+  h.emit({ sessionId: 'session-1', type: 'idle', runId: run, stopReason: 'end_turn' });
+  h.scheduler.advance(1500);
+  await tick();
+  assert.equal(h.dispatched.length, 2, 'the end of the original turn can continue into the next Goal round');
+
+  const inactive = await started(t);
+  inactive.emit({ sessionId: 'session-1', type: 'interrupted', reason: 'session-inactive' });
+  assert.equal(inactive.goal().status, 'paused');
+  assert.equal(inactive.goal().reason, 'session-inactive');
+  assert.equal(inactive.scheduler.pending(), 0);
 });
 
 test('disconnect pauses the goal for the affected session only', async t => {
@@ -379,6 +390,23 @@ test('an old run result cannot change a newer revision', async t => {
   h.emit({ sessionId: 'session-1', type: 'idle', runId: firstRun, stopReason: 'end_turn' });
   assert.equal(h.goal().revision, 3);
   assert.equal(h.dispatched.length, 2);
+});
+
+test('a session-unavailable pause auto-resumes when the session becomes user-idle', async t => {
+  const h = harness(t);
+  h.sessions.set('session-1', 'idle');
+  h.controller.start({ sessionId: 'session-1', objective: 'o', criteria: 'c' });
+  h.sessions.set('session-1', 'unknown');
+  await tick();
+  assert.equal(h.goal().status, 'paused');
+  assert.equal(h.goal().reason, 'session-unavailable');
+  h.sessions.set('session-1', 'idle');
+  h.emit({ sessionId: 'session-1', type: 'user-idle' });
+  assert.equal(h.scheduler.pending(), 1);
+  h.scheduler.advance(1500);
+  await tick();
+  assert.equal(h.goal().status, 'active');
+  assert.equal(h.dispatched.length, 1);
 });
 
 test('an immediate pause after start prevents the deferred dispatch', async t => {

@@ -226,7 +226,7 @@ function panelMarkup(t, languageChoice) {
 function panelScript(locale) {
   // The i18n prelude sits beside the dom helpers at the top level of the one
   // <script>, so every serialized view below resolves t() from that scope.
-  return `${domHelpersSource()}${browserSource(locale, ['common.', 'client.', 'goalDoc.', 'models.', 'fusion.', 'settings.'])}const vscode = acquireVsCodeApi(); (${panelClient.toString()})(${createModelsView.toString()}, ${createFusionView.toString()}, ${createSettingsView.toString()}, vscode, ${normalizeBaseUrlPath.toString()}, ${modelEfforts.toString()}); ${monitorScript(locale)} ${updateScript(locale)} ${fastContextScript(locale)}`;
+  return `${domHelpersSource()}${browserSource(locale, ['common.', 'client.', 'goalDoc.', 'models.', 'fusion.', 'settings.', 'panel.reload'])}const vscode = acquireVsCodeApi(); (${panelClient.toString()})(${createModelsView.toString()}, ${createFusionView.toString()}, ${createSettingsView.toString()}, vscode, ${normalizeBaseUrlPath.toString()}, ${modelEfforts.toString()}); ${monitorScript(locale)} ${updateScript(locale)} ${fastContextScript(locale)}`;
 }
 
 

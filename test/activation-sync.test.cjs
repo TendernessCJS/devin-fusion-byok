@@ -26,16 +26,17 @@ function cacheSyncFixture(t, { refreshResult, models = [{ uid: 'm1' }] } = {}) {
     },
   });
   t.after(() => loader.assertStubsUsed('cache-sync fixture'));
-  let status = 'ready';
+  let status = 'ready', authoritative = true;
   const sync = loader.module.exports.createCacheSync({
     config: () => ({}),
     catalog: () => ({ models, fusions: {}, routes: {} }),
-    readNativeCatalog: () => ({ models: [], allowedUids: new Set(), allowedMode: 'restricted', status }),
+    readNativeCatalog: () => ({ models: [], allowedUids: new Set(), allowedMode: 'restricted', status, authoritative }),
     log: (event, data) => logs.push({ event, data }),
     publish: async () => { publishCalls.push(1); },
   });
   return { sync, logs, calls, augOptions, publishCalls, executed, subscriptions: [],
-    setStatus: next => { status = next; } };
+    setStatus: next => { status = next; },
+    setAuthoritative: next => { authoritative = next; } };
 }
 
 test('an empty catalog still runs the check so recognized stale own entries can retire', t => {
@@ -74,6 +75,31 @@ test('a forced check always restamps the report', t => {
   assert.equal(f.calls[1].force, true);
 });
 
+test('repeated identical cli-cache skips are logged once', t => {
+  const refreshResult = { checked: 1, refreshed: [], skipped: [], errors: [] };
+  const f = cacheSyncFixture(t, { refreshResult });
+  f.sync.check();
+  refreshResult.skipped = [{ name: 'team_settings.x.bin', reason: 'no-improvement', missing: 0, stale: 240 }];
+  f.logs.length = 0;
+  f.sync.check();
+  f.sync.check();
+  const skips = f.logs.filter(line => line.event === 'cli-cache-skip');
+  assert.equal(skips.length, 1);
+  assert.deepEqual({ ...skips[0].data }, { name: 'team_settings.x.bin', reason: 'no-improvement', missing: 0, stale: 240 });
+});
+
+test('a changed cli-cache skip set is logged again with the new counts', t => {
+  const refreshResult = { checked: 1, refreshed: [], skipped: [{ name: 'team_settings.x.bin', reason: 'no-improvement', missing: 0, stale: 240 }], errors: [] };
+  const f = cacheSyncFixture(t, { refreshResult });
+  f.sync.check();
+  f.logs.length = 0;
+  refreshResult.skipped = [{ name: 'team_settings.x.bin', reason: 'no-improvement', missing: 0, stale: 239 }];
+  f.sync.check();
+  const skips = f.logs.filter(line => line.event === 'cli-cache-skip');
+  assert.equal(skips.length, 1);
+  assert.deepEqual({ ...skips[0].data }, { name: 'team_settings.x.bin', reason: 'no-improvement', missing: 0, stale: 239 });
+});
+
 test('changed() re-runs the check', t => {
   const f = cacheSyncFixture(t);
   f.sync.changed();
@@ -109,7 +135,7 @@ test('a failing cache probe logs and keeps the previous report', t => {
   const sync = loader.module.exports.createCacheSync({
     config: () => ({}),
     catalog: () => ({ models: [{ uid: 'm1' }], fusions: {}, routes: {} }),
-    readNativeCatalog: () => ({ models: [], allowedUids: new Set(), allowedMode: 'restricted', status: 'ready' }),
+    readNativeCatalog: () => ({ models: [], allowedUids: new Set(), allowedMode: 'restricted', status: 'ready', authoritative: true }),
     log: (event, data) => logs.push({ event, data }),
     publish: async () => {},
   });
@@ -331,34 +357,41 @@ test('an afterChange failure reaches the panel while the watcher only logs the c
   assert.equal(f.changedCalls.length, 0, 'a failed job publishes nothing');
 });
 
-test('the readiness gate switches retirement: loading is additive-only, ready retires', t => {
+test('the retirement gate follows the authoritative verdict, not the status string', t => {
   const f = cacheSyncFixture(t);
+  f.setAuthoritative(false);
   f.setStatus('loading');
   f.sync.check();
   assert.equal(f.calls.at(-1).retire, false, 'a loading native catalog forbids retirement');
   f.calls.at(-1).augment(Buffer.from('x'), '/r', () => {});
   assert.equal(f.augOptions.at(-1).retireOwn, false, 'augment stays additive-only while loading');
+  f.setAuthoritative(true);
   f.setStatus('ready');
   f.sync.check();
-  assert.equal(f.calls.at(-1).retire, true, 'a ready native catalog allows retirement');
+  assert.equal(f.calls.at(-1).retire, true, 'an authoritative native catalog allows retirement');
   f.calls.at(-1).augment(Buffer.from('x'), '/r', () => {});
   assert.equal(f.augOptions.at(-1).retireOwn, true, 'augment retires only under authority');
-  // unsupported/empty also count as authoritative; unavailable does not.
-  for (const [status, expected] of [['unsupported', true], ['empty', true], ['unavailable', false]]) {
+  // The status string alone never licenses retirement: empty and unsupported
+  // stay observable without proving completeness, exactly like unavailable.
+  for (const status of ['unsupported', 'empty', 'unavailable', 'ready']) {
+    f.setAuthoritative(false);
     f.setStatus(status);
     f.sync.check();
-    assert.equal(f.calls.at(-1).retire, expected, status);
+    assert.equal(f.calls.at(-1).retire, false, status + ' without authority must not retire');
   }
 });
 
 test('cli-cache-deferred logs once per non-authoritative spell', t => {
   const f = cacheSyncFixture(t);
+  f.setAuthoritative(false);
   f.setStatus('loading');
   f.sync.check(); f.sync.check(); f.sync.check();
   assert.equal(f.logs.filter(line => line.event === 'cli-cache-deferred').length, 1,
     'consecutive deferred checks log only once');
+  f.setAuthoritative(true);
   f.setStatus('ready');
   f.sync.check();
+  f.setAuthoritative(false);
   f.setStatus('unavailable');
   f.sync.check();
   assert.equal(f.logs.filter(line => line.event === 'cli-cache-deferred').length, 2,
@@ -397,7 +430,7 @@ for (const [before, after] of [['loading', 'ready'], ['unavailable', 'empty']]) 
     const file = path.join(dir, name);
     fs.writeFileSync(file, JSON.stringify({ version: 1, identity_digest: 'd', fetched_at_secs: 1, payload }));
     const bytesBefore = fs.readFileSync(file);
-    let status = before;
+    let status = before, authoritative = false;
     let probeCalls = 0;
     const countedOwnEntries = (data, options) => { probeCalls++; return realCatalog.staleOwnEntries(data, options); };
     const loader = createSandboxLoader({
@@ -415,14 +448,18 @@ for (const [before, after] of [['loading', 'ready'], ['unavailable', 'empty']]) 
     t.after(() => loader.assertStubsUsed('real cache-sync fixture'));
     const sync = loader.module.exports.createCacheSync({
       log: () => {}, config: () => ({}), catalog: () => current,
-      readNativeCatalog: () => ({ models: [], allowedUids: new Set(), allowedMode: 'restricted', status }),
+      readNativeCatalog: () => ({ models: [], allowedUids: new Set(), allowedMode: 'restricted', status, authoritative }),
       publish: async () => {},
     });
     sync.check();
     assert.equal(sync.diagnostics().ownShapeSignature, undefined, 'a non-authoritative check must not consume the pending signature');
     assert.ok(bytesBefore.equals(fs.readFileSync(file)), 'a non-authoritative check leaves the bytes alone');
     assert.equal(probeCalls, 0, 'a non-authoritative check never runs the shape probe');
+    // `empty` carries explicit authority here: it is the cache fixture's own
+    // verdict on a legitimately empty output, not the v1 empty observation,
+    // which can never confer authority on its own.
     status = after;
+    authoritative = true;
     const report = sync.check();
     assert.ok(report.refreshed.includes(name), 'the authoritative check rewrites the drifted payload');
     assert.ok(probeCalls >= 1, 'the first authoritative check probes the shape');
@@ -463,7 +500,7 @@ for (const before of ['loading', 'unavailable']) {
     const file = path.join(dir, name);
     fs.writeFileSync(file, JSON.stringify({ version: 1, identity_digest: 'd', fetched_at_secs: 1, payload }));
     const calls = [];
-    let status = before;
+    let status = before, authoritative = false;
     const loader = createSandboxLoader({
       filename: path.resolve(__dirname, '../src/activation/cache-sync.cjs'),
       overrides: {
@@ -477,7 +514,7 @@ for (const before of ['loading', 'unavailable']) {
     t.after(() => loader.assertStubsUsed('hidden-signature fixture'));
     const sync = loader.module.exports.createCacheSync({
       log: () => {}, config: () => live, catalog: () => current,
-      readNativeCatalog: () => ({ models: [], allowedUids: new Set(), allowedMode: 'restricted', status }),
+      readNativeCatalog: () => ({ models: [], allowedUids: new Set(), allowedMode: 'restricted', status, authoritative }),
       publish: async () => {},
     });
     const uids = () => fields(Buffer.from(JSON.parse(fs.readFileSync(file, 'utf8')).payload, 'base64'), 1)
@@ -488,7 +525,7 @@ for (const before of ['loading', 'unavailable']) {
     assert.equal(sync.diagnostics().hiddenNativeSignature, undefined, 'and never consumes the pending signature');
     assert.ok(uids().includes('native-hide-me'), 'nor rewrites the payload');
 
-    status = 'ready';
+    status = 'ready'; authoritative = true;
     sync.check();
     assert.equal(calls[1].force, true, 'the first authoritative check sees the pending hide change');
     assert.ok(!uids().includes('native-hide-me'), 'the hidden native is actually removed');

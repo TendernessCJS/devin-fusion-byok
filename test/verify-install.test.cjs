@@ -61,6 +61,27 @@ test('replay-failed, tool-name-unknown and forward-timeout never produce warn or
   assert.equal(verdictOf([{ level: 'INFO' }, { level: 'PASS' }]), 'ok');
 });
 
+test('forward-failed aggregates as INFO only, with up to three distinct phases, and never warns', () => {
+  const agg = aggregateLog(parseLogLines([
+    line('2026-11-09T11:00:00Z', 'chat-complete', { status: 200 }),
+    line('2026-11-09T11:20:00Z', 'catalog', { rpc: 'GetUserStatus', models: 1, matrix: 1, beforeOwn: 0, afterOwn: 1 }),
+    line('2026-11-09T11:30:00Z', 'forward-failed', { phase: 'connect', code: 'ECONNREFUSED' }),
+    line('2026-11-09T11:31:00Z', 'forward-failed', { phase: 'stream', code: 'unknown' }),
+    line('2026-11-09T11:32:00Z', 'forward-failed', { phase: 'stream', code: 'unknown' }),
+    line('2026-11-09T11:33:00Z', 'forward-failed', { phase: 'headers', code: 'unknown' }),
+    line('2026-11-09T11:34:00Z', 'forward-failed', { phase: 'body', code: 'unknown' }),
+  ].join('\n'), 24, NOW));
+  assert.equal(agg.forwardFailed, 5);
+  const { infos, warns } = evaluateLog(agg);
+  assert.deepEqual(warns, [], 'an upstream-hop failure is not a verdict on this extension');
+  const entry = infos.find(message => message.startsWith('forward-failed'));
+  assert.ok(entry, 'the count is reported');
+  assert.match(entry, /forward-failed × 5/);
+  assert.match(entry, /（connect\/stream\/headers）/, 'at most three distinct phases, first-seen order');
+  assert.ok(!entry.includes('body'), 'the fourth distinct phase is truncated away');
+  assert.equal(verdictOf([{ level: 'INFO' }, { level: 'PASS' }]), 'ok');
+});
+
 test('replay reasons aggregate by count from the real object shape, and never become object keys', () => {
   const agg = aggregateLog(parseLogLines([
     line('2026-11-09T11:40:00Z', 'state-envelope-replay-failed', { reasons: { id: 1 } }),

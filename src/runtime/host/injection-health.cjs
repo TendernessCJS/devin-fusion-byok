@@ -10,7 +10,7 @@ const { translator } = require('../../i18n/index.cjs');
 // nothing that changes between identical calls. The display language is an
 // input too (`t`): label and hint are panel copy; context-diagnostics keeps
 // only id and state, so its file never depends on the language.
-function checkInjectionHealth({ enabled = true, backendStatus, bridgeState, bridgeHook, envValue, expectedEnv, cliCache, acpObserved = 0, acpOwnModels = 0, t = translator() } = {}) {
+function checkInjectionHealth({ enabled = true, backendStatus, bridgeState, bridgeHook, envValue, expectedEnv, cliCache, acpObserved = 0, acpOwnModels = 0, acpAttached = false, ownModels = 0, t = translator() } = {}) {
   const items = [];
   const label = id => t('health.' + id);
   if (enabled === false) {
@@ -41,11 +41,24 @@ function checkInjectionHealth({ enabled = true, backendStatus, bridgeState, brid
   const cacheHint = writeFailed ? t('health.cache.writeFailed')
     : unsupported ? t('health.cache.unsupported')
     : unchecked ? t('health.cache.unchecked')
-    : t('health.cache.writeFailed');
+    : t('health.cache.ok');
   items.push({ id: 'cache', label: label('cache'), state: cacheState, hint: cacheHint });
-  const acpState = acpObserved > 0 ? (acpOwnModels > 0 ? 'ok' : 'bad') : 'unknown';
-  items.push({ id: 'acp', label: label('acp'), state: acpState,
-    hint: t('health.acp.hint') });
+  // Counts only prove anything while the observer surface is attached: a
+  // stale counter from a disposed generation must not read as a valid (or
+  // failed) observation. Zero observed own entries is fine exactly when the
+  // catalog itself expects zero — nothing is missing in that case.
+  const acpProven = acpAttached && acpObserved > 0;
+  const acpState = acpProven ? ((acpOwnModels > 0 || ownModels === 0) ? 'ok' : 'bad') : 'unknown';
+  // An unattached observation surface says nothing about the session catalog:
+  // it must never read as "reload the window". Only a live surface that has
+  // not seen a session yet, or one that saw a session without our models,
+  // is actionable — and only when the catalog expects any own models at all.
+  const acpAction = ownModels > 0 && (acpState === 'bad' || (acpState === 'unknown' && acpAttached))
+    ? 'reload' : undefined;
+  const acpHint = acpState === 'unknown' && !acpAttached ? t('health.acp.unattached')
+    : acpState === 'unknown' && ownModels > 0 ? t('health.acp.pending')
+    : t('health.acp.hint');
+  items.push({ id: 'acp', label: label('acp'), state: acpState, hint: acpHint, ...(acpAction ? { action: acpAction } : {}) });
   return { ok: items.every(item => item.state !== 'bad'), items };
 }
 

@@ -52,9 +52,15 @@ function createSettingsView(ui) {
     if (health && Array.isArray(health.items)) {
       container.append(element('p', { class: 'hint',
         text: t('settings.health', { items: health.items.map(item => `${item.label} ${({ ok: '✓', bad: '✗', unknown: t('settings.health.unknown') })[item.state]}`).join(' · ') }) }));
-      if (health.ok === false) {
-        const hints = health.items.filter(item => item.state === 'bad' && item.hint).map(item => item.hint).join(' ');
-        if (hints) container.append(element('p', { class: 'warn mt', text: hints }));
+      const showHint = item => item.hint && (item.state === 'bad' || (item.id === 'acp' && item.state === 'unknown'));
+      const hints = health.items.filter(showHint).map(item => item.hint).join(' ');
+      if (hints) {
+        container.append(element('p', { class: 'warn mt', text: hints }));
+        // Only the acp row can ask for a reload: it is the one surface whose staleness
+        // is fixed by rebuilding the session directory.
+        if (health.items.some(item => showHint(item) && item.action === 'reload')) {
+          container.append(element('div', { class: 'mt' }, button(t('panel.reload'), () => run(() => request('window.reload')), '')));
+        }
       }
     }
     const setting = (title, sub, control) => element('div', { class: 'setting' },
@@ -218,6 +224,9 @@ function createSettingsView(ui) {
     else {
       const parts = [];
       if (report.refreshed?.length) parts.push(t('settings.cache.rewritten', { names: report.refreshed.map(name => name.split('.')[0]).join(t('common.enumSep')) }));
+      for (const d of report.details || []) {
+        if (typeof d.injected === 'number' && d.injected > 0) parts.push(t('settings.cache.injected', { name: d.name.split('.')[0], count: d.injected }));
+      }
       const SKIP_REASONS = { 'no-improvement': t('settings.cache.skip.noImprovement'), unsupported: t('settings.cache.skip.unsupported'), 'read-failed': t('settings.cache.skip.readFailed') };
       // Injection failures and unreadable/unsupported cache formats are not "no
       // rewrite needed": the file was left alone for a reason the user can act on.
@@ -267,7 +276,8 @@ function createSettingsView(ui) {
     }
     const contract = state().nativeContract;
     if (contract && contract.status === 'drift') {
-      const ARTIFACT_NAMES = { cli: 'CLI', ls: 'LS', desktop: t('settings.contract.desktop'), chat: t('settings.contract.chat') };
+      const ARTIFACT_NAMES = { cli: 'CLI', ls: 'LS', desktop: t('settings.contract.desktop'), acp: t('settings.contract.acp'),
+        exthost: t('settings.contract.exthost') };
       const MARKER_NAMES = { 'artifact-missing': t('settings.contract.missingFile'), 'too-large': t('settings.contract.tooLarge') };
       const missing = Object.entries(contract.missing || {}).map(([artifact, markers]) =>
         t('settings.contract.lacks', { artifact: ARTIFACT_NAMES[artifact] || artifact,

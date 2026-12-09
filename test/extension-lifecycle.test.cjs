@@ -25,12 +25,15 @@ function fixture(t, initial = {}) {
   const state = new Map(Object.entries(initial.state || {})), commands = new Map(), logs = [], notices = [], watchers = [], preferenceListeners = [];
   const updates = [], bridges = [];
   let disposed = 0, installed = 0, managerOptions, autoContinueOptions, warningResult;
-  const cacheChecks = [], executed = [], authOptions = [];
+  const cacheChecks = [], executed = [], authOptions = [], authRefreshes = [], watchdogs = [];
   let authDisposed = 0, acpDisposed = 0, bridgeDisposeError = null;
+  const acpObservers = [];
+  let authRefreshResult = { ok: true };
   const authHandle = {
     deactivated: 0,
     deactivate() { this.deactivated += 1; },
     dispose() { authDisposed += 1; },
+    refresh() { authRefreshes.push({}); return authRefreshResult; },
     status: { state: 'observing', calls: 0, rewrites: 0 },
   };
   const httpConfig = { ...(initial.http || {}) };
@@ -106,12 +109,26 @@ function fixture(t, initial = {}) {
       pushNativeModels: options => { pushes.push(options); return Promise.resolve(pushResult); } },
     // Lifecycle fixtures own no control channel — the proxy handshake stub only
     // says the backend accepted a policy so the activation gate proceeds.
-    './runtime/host/proxy.cjs': { pushProxy: async () => ({ ok: true, ready: true }) },
+    './runtime/host/proxy.cjs': { pushProxy: async () => { recoveryOrder.push('proxy'); return proxyPushResult; } },
     './goal/continue-hook.cjs': { installGoalContinue: () => null },
     './runtime/host/auto-continue.cjs': { installAutoContinue: options => { autoContinueOptions = options;
       return { status: () => ({ installed: true, connections: 0, activeSessions: 0, pendingTimers: 0, autoContinueCount: 0 }), reset() {}, cancelSession: () => false, dispose() {} }; } },
-    './runtime/host/acp-observer.cjs': { installAcpObserver: () => ({ dispose() { acpDisposed += 1; } }) },
+    './runtime/host/acp-observer.cjs': { installAcpObserver: () => {
+      // Each install is its own generation: counters and attachment live on
+      // the instance, so a reinstalled observer provably starts blank.
+      const observer = { attached: false, responses: 0, last: null };
+      acpObservers.push(observer);
+      return {
+        get status() { return { attached: observer.attached, responses: observer.responses, last: observer.last }; },
+        dispose() { acpDisposed += 1; } };
+    } },
     './runtime/host/auth-status.cjs': { installAuthStatusInjection: options => { authOptions.push(options); return authHandle; } },
+    './runtime/host/backend-watchdog.cjs': { createBackendWatchdog: options => {
+      const record = { options, started: 0, stopped: 0,
+        start() { this.started += 1; }, stop() { this.stopped += 1; },
+        check: async () => {}, diagnostics: () => ({ failures: 0, lastOkAt: 0, lastRestartAt: 0 }) };
+      watchdogs.push(record); return record;
+    } },
     './runtime/source-identity.cjs': { runtimeIdentity: () => identity },
     './runtime/contract.cjs': { ...realRequire('./runtime/contract.cjs'), rootIdentity: () => identity },
     './runtime/bridge.cjs': { createLsBridge: async (_port, options) => { bridges.push(options); return { port: 4567, close() {} }; } },
@@ -134,19 +151,49 @@ function fixture(t, initial = {}) {
       .createManagedSettingsGate({ timeoutMs: initial.managedSettingsTimeoutMs }),
   };
   if (initial.hostDisabled) overrides['./lifecycle/host-disabled.cjs'] = { isHostDisabled: () => true };
+  if (initial.watchRecovery) {
+    // Origin resolution shells out to ps in the real module — the recovery
+    // ordering contract does not depend on it, so the stub answers at once.
+    overrides['./activation/effective-origin.cjs'] = {
+      resolveEffectiveOrigin: async () => ({ origin: null, source: 'default' }),
+      resolveEffectiveOriginWhenAvailable: async () => ({ origin: 'https://fixture-origin', source: 'config' }) };
+    overrides['./runtime/host/upstream.cjs'] = {
+      pushUpstream: async () => { recoveryOrder.push('upstream'); return upstreamPushResult; },
+      httpFetch: async () => { throw new Error('unused in fixture'); } };
+  }
   const remoteCalls = { start: 0, stop: 0, ensure: 0, probe: 0 };
-  let remoteEnsure = () => initial.deadTunnel ? Promise.reject(new Error('remote_exec_unavailable')) : Promise.resolve();
+  let supportStarted = false;
+  const recoveryOrder = [];
+  let proxyPushResult = { ok: true, ready: true }, upstreamPushResult = { ok: true, custom: true };
+  // The default is the honest answer for an unverifiable exec channel:
+  // capabilities alone never prove the tunnel, so the probe rejects unless a
+  // test explicitly installs a working one.
+  let remoteEnsure = () => initial.workingTunnel ? Promise.resolve() : Promise.reject(new Error('remote_exec_unavailable'));
   // Installed unconditionally so a local window can assert it never starts the
   // process-global remote wrappers.
   overrides['./activation/remote-support.cjs'] = {
     discoverRemoteMain: () => null,
     describeError: () => ({ code: 'stub' }),
+    // The cloud-remote predicate is part of the enable gate's contract, so the
+    // stub must provide the real one rather than silently dropping the export.
+    isCloudRemote: realRequire('./activation/remote-support.cjs').isCloudRemote,
     probeRemoteSupport: () => { remoteCalls.probe++; return Promise.resolve(); },
     createRemoteSupport: () => ({
-      start() { remoteCalls.start++; return Promise.resolve(); },
-      stop() { remoteCalls.stop++; },
+      start() {
+        // The real start() no-ops on cloud remotes; the stub mirrors that
+        // refusal so only genuinely supported windows count as started.
+        if (realRequire('./activation/remote-support.cjs').isCloudRemote(vscode.env?.remoteName)) return Promise.resolve();
+        remoteCalls.start++; supportStarted = true; return Promise.resolve();
+      },
+      stop() { remoteCalls.stop++; supportStarted = false; },
       status: () => [],
-      capabilities: () => initial.deadTunnel ? { sshForward: false, tunnel: false } : { sshForward: true, tunnel: true },
+      // Capabilities are a spawn-wrapper shape, not a handshake: they only
+      // exist while the wrappers are installed, and sshForward alone never
+      // opts a window into the managed redirect.
+      capabilities: () => initial.missingCapabilities ? null
+        : !supportStarted ? null
+        : initial.sshOnly ? { sshForward: true, tunnel: false }
+        : initial.deadTunnel ? { sshForward: false, tunnel: false } : { sshForward: true, tunnel: true },
       ensureCurrentRemoteWindowTunnel() { remoteCalls.ensure++; return remoteEnsure(); },
     }),
   };
@@ -154,10 +201,33 @@ function fixture(t, initial = {}) {
     vscode.env = { language: 'zh-cn', remoteName: 'ssh-remote' };
     vscode.extensions.getExtension = () => undefined;
   }
+  if (initial.cloud) {
+    // A cloud window still resolves the local native API — the refusal must
+    // come from the remote name, not from the extension lookup failing.
+    vscode.env = { language: 'zh-cn', remoteName: 'devin-cloud' };
+  }
+  // Tests that need authority/timeout ordering capture the long timers (the
+  // replay budget is 15s of real time) instead of letting the 0ms collapse
+  // fire them at the first macrotask. Captured entries only fire when the
+  // test explicitly flushes them; clearTimeout marks them cancelled.
+  let longTimerCapture = null;
+  const shimmedSetTimeout = (fn, ms) => {
+    if (longTimerCapture && ms >= 1000) {
+      const entry = { fn, ms, cancelled: false, fired: false, captured: true,
+        unref() { return this; }, ref() { return this; } };
+      longTimerCapture.push(entry);
+      return entry;
+    }
+    return setTimeout(fn, 0);
+  };
+  const shimmedClearTimeout = handle => {
+    if (handle?.captured === true) { handle.cancelled = true; return; }
+    return clearTimeout(handle);
+  };
   const loader = createSandboxLoader({ filename, overrides, globals: {
     // Lifecycle fixtures must not inherit the developer shell's proxy policy.
     process: Object.assign(Object.create(process), { env: {} }),
-    AbortController, AbortSignal, setInterval, clearInterval, setTimeout: (fn, _ms) => setTimeout(fn, 0), clearTimeout,
+    AbortController, AbortSignal, setInterval, clearInterval, setTimeout: shimmedSetTimeout, clearTimeout: shimmedClearTimeout,
     fetch: (...args) => fetchImpl(...args),
     // The managed-settings gate keeps a real drain budget: under the zero-delay
     // shim above its 5s bound collapses to 0ms, so drain always reports a
@@ -188,12 +258,25 @@ function fixture(t, initial = {}) {
     setWarningResult: value => { warningResult = value; },
     firePreference: (key = 'devin.acp.agentPreferences') => Promise.all(preferenceListeners.map(fn => fn({ affectsConfiguration: name => name === key }))),
     cacheChecks: () => cacheChecks,
-    executed: () => executed, authOptions: () => authOptions,
-    authDisposed: () => authDisposed,
-    acpDisposed: () => acpDisposed, setBridgeDisposeError: error => { bridgeDisposeError = error; },
+    executed: () => executed, authOptions: () => authOptions, watchdogs: () => watchdogs,
+    authDisposed: () => authDisposed, authRefreshes: () => authRefreshes.length,
+    setAuthRefreshResult: value => { authRefreshResult = value; },
+    acpDisposed: () => acpDisposed, acpObservers: () => acpObservers,
+    setAcpObserverAttached: value => { acpObservers.at(-1).attached = value; },
+    setBridgeDisposeError: error => { bridgeDisposeError = error; },
     setHttp: patch => Object.assign(httpConfig, patch),
     settle: async (ticks = 20) => { for (let index = 0; index < ticks; index++) await next(); },
+    captureLongTimers: () => { longTimerCapture = []; },
+    longTimers: () => (longTimerCapture || []).map(entry => ({ ms: entry.ms, cancelled: entry.cancelled, fired: entry.fired })),
+    fireLongTimers: () => {
+      for (const entry of (longTimerCapture || []).slice()) {
+        if (!entry.cancelled && !entry.fired) { entry.fired = true; entry.fn(); }
+      }
+    },
     remoteCalls: () => remoteCalls,
+    recoveryOrder: () => recoveryOrder,
+    setUpstreamPushResult: value => { upstreamPushResult = value; },
+    setProxyPushResult: value => { proxyPushResult = value; },
     setRemoteEnsure: fn => { remoteEnsure = fn; },
     counts: () => ({ installed, disposed }) };
 }
@@ -614,7 +697,10 @@ test('backend sync hydrates the actual extension manager without LS observations
   assert.ok(sweRow);
   assert.equal(sweRow.eligible, true);
   f.setNativeRead(async () => ({ status: 'empty', models: [] }));
-  assert.equal((await manager.dispatch('refreshNativeModels')).nativeFamilies.length, 0);
+  const retained = await manager.dispatch('refreshNativeModels');
+  assert.ok(retained.nativeFamilies.length > 0,
+    'an empty observation is not authoritative: the last ready view is retained');
+  assert.equal(retained.nativeFamilies.flatMap(family => family.members).some(m => m.uid === record.uid), true);
 });
 
 test('late backend sync cannot publish after unload', async t => {
@@ -923,6 +1009,9 @@ test('enable installs the auth hook with the event contract and no desktop refre
   for (const key of ['isEnabled', 'onNativeModels', 'getCatalog']) {
     assert.equal(typeof options[key], 'function', key + ' is wired');
   }
+  assert.ok('authStoreDbPath' in options, 'enable propagates the resolved auth store path (null when the layout is unrecognised)');
+  assert.equal(options.authStoreDbPath, path.join(path.dirname(f.root), 'state.vscdb'),
+    'the replay reads the store that sits next to this host\'s own globalStorage, resolved from the session root');
   assert.equal(f.executed().filter(command => command === 'devin.refreshUserStatus').length, 0,
     '3.12.17 removed the desktop command — nothing may try to emit it');
   assert.equal(f.logs.filter(line => line.includes('publication')).length, 0,
@@ -931,6 +1020,174 @@ test('enable installs the auth hook with the event contract and no desktop refre
   const manager = realRequire('./panel/manager.cjs').createManager(f.managerOptions());
   assert.equal(manager.state().health.items.some(item => item.id === 'catalog'), false,
     'no catalog item without an emitter to confirm it');
+});
+
+test('activation starts exactly one backend watchdog and teardown stops it', async t => {
+  const f = fixture(t);
+  await f.activate(f.context);
+  await f.settle();
+  assert.equal(f.watchdogs().length, 1, 'one watchdog per live generation');
+  assert.equal(f.watchdogs()[0].started, 1, 'the watchdog is started once the backend gate passes');
+  assert.equal(f.watchdogs()[0].stopped, 0);
+  assert.equal(f.watchdogs()[0].options.root, f.root, 'the probe validates this session root identity');
+  assert.equal(typeof f.watchdogs()[0].options.ensure, 'function', 'the restart path is injected from the activation layer');
+  await f.deactivate();
+  assert.equal(f.watchdogs()[0].stopped, 1, 'teardown stops the watchdog');
+});
+
+test('watchdog recovery repushes upstream before proxy through the serialised writers', async t => {
+  const f = fixture(t, { watchRecovery: true });
+  await f.activate(f.context);
+  await f.settle();
+  assert.equal(f.watchdogs().length, 1);
+  f.recoveryOrder().length = 0;
+  const controller = new AbortController();
+  const health = await f.watchdogs()[0].options.ensure({ root: f.root, extensionPath: f.context.extensionPath,
+    log: () => {}, port: 39842, signal: controller.signal });
+  assert.ok(health && typeof health === 'object', 'a successful recovery returns the backend health');
+  assert.deepEqual(f.recoveryOrder(), ['upstream', 'proxy'],
+    'origin lands before the proxy gate so a proxy-cold backend never forwards to the default upstream');
+});
+
+test('watchdog recovery forces both pushes even when nothing changed since activation', async t => {
+  const f = fixture(t, { watchRecovery: true });
+  await f.activate(f.context);
+  await f.settle();
+  f.recoveryOrder().length = 0;
+  const controller = new AbortController();
+  await f.watchdogs()[0].options.ensure({ root: f.root, extensionPath: f.context.extensionPath,
+    log: () => {}, port: 39842, signal: controller.signal });
+  assert.equal(f.recoveryOrder().filter(entry => entry === 'proxy').length, 1,
+    'the replacement backend is proxy-cold: the push is forced past the unchanged-config dedupe');
+  assert.equal(f.recoveryOrder().filter(entry => entry === 'upstream').length, 1,
+    'the upstream commit is re-published after the dedupe key is invalidated');
+});
+
+test('watchdog recovery rejects when the upstream push fails and never reaches the proxy push', async t => {
+  const f = fixture(t, { watchRecovery: true });
+  await f.activate(f.context);
+  await f.settle();
+  f.recoveryOrder().length = 0;
+  f.setUpstreamPushResult({ ok: false, reason: 'rejected' });
+  const controller = new AbortController();
+  await assert.rejects(
+    f.watchdogs()[0].options.ensure({ root: f.root, extensionPath: f.context.extensionPath,
+      log: () => {}, port: 39842, signal: controller.signal }),
+    error => error?.code === 'upstream_unavailable');
+  assert.deepEqual(f.recoveryOrder(), ['upstream'], 'no proxy push happens when the origin never landed');
+});
+
+test('watchdog recovery rejects when the proxy push fails after a landed origin', async t => {
+  const f = fixture(t, { watchRecovery: true });
+  await f.activate(f.context);
+  await f.settle();
+  f.recoveryOrder().length = 0;
+  f.setProxyPushResult({ ok: false, reason: 'sync_error' });
+  const controller = new AbortController();
+  await assert.rejects(
+    f.watchdogs()[0].options.ensure({ root: f.root, extensionPath: f.context.extensionPath,
+      log: () => {}, port: 39842, signal: controller.signal }),
+    error => error?.code === 'proxy_unavailable');
+  assert.deepEqual(f.recoveryOrder(), ['upstream', 'proxy'], 'the proxy push was attempted before the rejection');
+});
+
+test('a remote window never starts a backend watchdog', async t => {
+  const f = fixture(t, { remote: true });
+  await f.activate(f.context);
+  await f.settle();
+  assert.equal(f.watchdogs().length, 0, 'remote windows share the backend but do not own it');
+  await f.deactivate();
+});
+
+test('the auth replay waits for the catalog to turn authoritative', async t => {
+  const f = fixture(t);
+  f.captureLongTimers();
+  const record = { uid: 'swe-2-high', label: 'P', disabled: false, isModelRouter: false, harnessUids: [] };
+  let result = { status: 'empty', models: [] };
+  f.setNativeRead(async () => result);
+  await f.activate(f.context);
+  await f.settle();
+  assert.equal(f.authRefreshes(), 0, 'an empty observation is observable, not authoritative — no replay');
+  assert.equal(f.longTimers().some(timer => timer.ms === 15000 && !timer.cancelled && !timer.fired), true,
+    'the replay budget timer is armed while authority is pending');
+  result = { status: 'unsupported', models: [] };
+  await f.managerOptions().refreshNativeModels();
+  await f.settle();
+  assert.equal(f.authRefreshes(), 0, 'unsupported is not proof of completeness either');
+  result = { status: 'ready', models: [] };
+  await f.managerOptions().refreshNativeModels();
+  await f.settle();
+  assert.equal(f.authRefreshes(), 0, 'a ready-but-empty catalog is still not authoritative');
+  result = { status: 'ready', models: [record] };
+  await f.managerOptions().refreshNativeModels();
+  await f.settle();
+  assert.equal(f.authRefreshes(), 1, 'the replay fires exactly once after authority arrives');
+  assert.equal(f.longTimers().some(timer => timer.ms === 15000 && timer.cancelled), true,
+    'the replay cancels its timeout once authority wins the race');
+});
+
+test('an unavailable first sync does not replay; authority arriving later fires exactly once', async t => {
+  const f = fixture(t);
+  f.captureLongTimers();
+  let result = { status: 'unavailable', models: [] };
+  f.setNativeRead(async () => result);
+  await f.activate(f.context);
+  await f.settle();
+  assert.equal(f.counts().installed, 1, 'activation itself completed');
+  assert.equal(f.authRefreshes(), 0, 'an unavailable first sync is not authoritative — no replay');
+  result = { status: 'ready', models: [{ uid: 'swe-2-high', label: 'P', disabled: false, isModelRouter: false, harnessUids: [] }] };
+  await f.managerOptions().refreshNativeModels();
+  await f.settle();
+  assert.equal(f.authRefreshes(), 1, 'the replay fires once authority arrives');
+  await f.managerOptions().refreshNativeModels();
+  await f.settle();
+  assert.equal(f.authRefreshes(), 1, 'the replay fires exactly once per activation');
+});
+
+test('a no-capture replay verdict is logged with its store detail instead of staying silent', async t => {
+  const f = fixture(t);
+  f.captureLongTimers();
+  f.setAuthRefreshResult({ ok: false, reason: 'no-capture', store: 'locked' });
+  f.setNativeRead(async () => ({ status: 'ready', models: [{ uid: 'swe-2-high', label: 'P', disabled: false, isModelRouter: false, harnessUids: [] }] }));
+  await f.activate(f.context);
+  await f.settle();
+  assert.equal(f.authRefreshes(), 1, 'the replay fired once authority arrived');
+  const line = f.logs.find(entry => entry.includes('auth-status-refresh-skipped'));
+  assert.ok(line, 'no-capture is no longer a silent branch');
+  assert.ok(line.includes('no-capture'), 'the verdict reason is logged');
+  assert.ok(line.includes('locked'), 'the store detail is logged with it');
+});
+
+test('the replay times out with catalog-not-ready and a late authority does not replay', async t => {
+  const f = fixture(t);
+  f.captureLongTimers();
+  f.setNativeRead(async () => ({ status: 'unavailable', models: [] }));
+  await f.activate(f.context);
+  await f.settle();
+  assert.equal(f.authRefreshes(), 0);
+  f.fireLongTimers();
+  await f.settle();
+  assert.ok(f.logs.some(line => line.includes('auth-status-refresh-skipped') && line.includes('catalog-not-ready')),
+    'the timeout is observable as a fixed-reason skip');
+  f.setNativeRead(async () => ({ status: 'ready', models: [{ uid: 'swe-2-high', label: 'P', disabled: false, isModelRouter: false, harnessUids: [] }] }));
+  await f.managerOptions().refreshNativeModels();
+  await f.settle();
+  assert.equal(f.authRefreshes(), 0, 'authority arriving after the timeout must not replay anymore');
+});
+
+test('disable before the catalog turns authoritative suppresses the auth replay', async t => {
+  const f = fixture(t);
+  f.captureLongTimers();
+  let release;
+  f.setNativeRead(() => new Promise(resolve => { release = resolve; }));
+  await f.activate(f.context);
+  await f.settle();
+  await f.commands.get('devinFusionByok.disable')();
+  release({ status: 'ready', models: [{ uid: 'swe-2-high', label: 'P', disabled: false, isModelRouter: false, harnessUids: [] }] });
+  await f.settle();
+  assert.equal(f.authRefreshes(), 0, 'a torn-down generation never replays after the late authority');
+  assert.ok(!f.logs.some(line => line.includes('catalog-not-ready')),
+    'a torn-down generation does not even log the timeout skip');
 });
 
 test('disable reports the settings restored and never touches a desktop restore', async t => {
@@ -1271,14 +1528,61 @@ test('a local window never installs the process-global remote wrappers', async t
   assert.ok(!f.logs.some(line => line.includes('remote-support-unavailable')));
 });
 
+test('an initially-disabled local window still probes remote support without installing it', async t => {
+  const f = fixture(t, { config: { enabled: false } });
+  await f.activate(f.context);
+  await f.settle();
+  assert.equal(f.remoteCalls().start, 0, 'a local window never installs the process-global wrappers');
+  assert.equal(f.remoteCalls().ensure, 0);
+  assert.equal(f.remoteCalls().probe, 1, 'the read-only probe does not depend on the panel switch');
+  assert.equal(f.counts().installed, 0, 'the disabled plugin still installs no LS bridge');
+});
+
+test('acp attachment reaches injection health and disappears after teardown without throwing', async t => {
+  const f = fixture(t);
+  await f.activate(f.context);
+  await f.settle();
+  const acpItem = () => f.managerOptions().health().items.find(item => item.id === 'acp');
+  assert.equal(acpItem().state, 'unknown');
+  assert.equal(acpItem().hint, '本宿主没有与 ACP 会话建立观测连接，因此无法判断当前会话的模型列表；这不代表模型不可用。若模型选择器里没有本插件的模型，重新打开模型选择器即可，通常不需要重载窗口。');
+  assert.equal(Object.hasOwn(acpItem(), 'action'), false, 'an unattached observer never asks for a reload');
+  f.setAcpObserverAttached(true);
+  assert.equal(acpItem().hint, '本次启用后还没观测到会话建立：当前会话可能建立于插件启用之前，因此看不到本插件的模型。新建对话或重新打开模型选择器；仍看不到时重载窗口。');
+  assert.equal(acpItem().action, 'reload', 'a live observer that has not seen a session is actionable');
+  await f.deactivate();
+  assert.equal(Object.hasOwn(acpItem(), 'action'), false, 'teardown clears the observer instead of leaving a stale attachment');
+  assert.equal(acpItem().hint, '本宿主没有与 ACP 会话建立观测连接，因此无法判断当前会话的模型列表；这不代表模型不可用。若模型选择器里没有本插件的模型，重新打开模型选择器即可，通常不需要重载窗口。');
+});
+
+test('a re-enabled generation starts with a blank observer instead of inheriting prior observations', async t => {
+  const f = fixture(t);
+  await f.activate(f.context);
+  await f.settle();
+  const acpItem = () => f.managerOptions().health().items.find(item => item.id === 'acp');
+  const first = f.acpObservers().at(-1);
+  first.attached = true; first.responses = 3; first.last = { ownModels: 5, plainModels: 5, fusionModels: 0, uniqueModels: 20 };
+  assert.equal(acpItem().state, 'ok', 'the first generation proves its observation');
+  await f.commands.get('devinFusionByok.disable')();
+  const config = JSON.parse(fs.readFileSync(f.configFile)); config.enabled = true;
+  fs.writeFileSync(f.configFile, JSON.stringify(config));
+  f.watchers[0]();
+  await f.settle();
+  const second = f.acpObservers().at(-1);
+  assert.notEqual(second, first, 're-enable installs a fresh observer');
+  assert.equal(second.responses, 0);
+  assert.equal(second.last, null);
+  assert.equal(acpItem().state, 'unknown', 'a blank observer is unverified, never a carried-over verdict');
+  assert.equal(Object.hasOwn(acpItem(), 'action'), false, 'no reload is demanded on a fresh generation');
+});
+
 test('a remote window without the native extension activates through the reverse tunnel only', async t => {
-  const f = fixture(t, { remote: true });
+  const f = fixture(t, { remote: true, workingTunnel: true });
   const api = await f.activate(f.context);
   await f.settle();
   assert.equal(f.globals.agentEnv['devin-cli'].WINDSURF_API_SERVER_URL, 'http://127.0.0.1:39842',
     'the agentEnv write still routes the remote CLI at the local backend');
-  assert.equal(f.remoteCalls().start, 2, 'the tunnel install starts eagerly and the enable path starts it');
-  assert.equal(f.remoteCalls().ensure, 1, 'the current window tunnel is requested once');
+  assert.equal(f.remoteCalls().start, 1, 'the install-time eager start is the only one — no redundant start in enable');
+  assert.equal(f.remoteCalls().ensure, 1, 'the preflight probes the current window tunnel exactly once');
   assert.equal(api.status().state, 'ready');
   assert.deepEqual(api.status().tunnels, []);
   assert.equal(f.counts().installed, 0, 'no LS bridge installs without the native extension');
@@ -1287,18 +1591,34 @@ test('a remote window without the native extension activates through the reverse
   assert.equal(f.remoteCalls().stop, 1, 'teardown stops the tunnel support');
 });
 
-test('a remote window without a working tunnel restores the stale loopback redirect', async t => {
+test('a remote window without a working tunnel never writes managed settings at all', async t => {
   const f = fixture(t, { remote: true, deadTunnel: true });
   await f.activate(f.context);
   await f.settle();
   assert.equal(Object.hasOwn(f.globals.agentEnv['devin-cli'], 'WINDSURF_API_SERVER_URL'), false,
-    'the managed agentEnv write is rolled back when no remote path can be established');
+    'no loopback redirect is written when no remote path can be established');
   assert.equal(f.globals.agentEnv['devin-cli'].KEEP, 'user-value');
+  assert.deepEqual(f.updates, [], 'the failure happens before any managed write, not write-then-restore');
+  assert.equal(f.counts().installed, 0, 'no LS bridge is installed');
+  assert.equal(f.spawns.length, 0, 'the backend is never started for an unsupported remote');
+  assert.equal(f.remoteCalls().ensure, 0, 'no tunnel is even requested without capabilities');
   assert.ok(f.notices.some(text => text.includes('无法建立到本机连接服务的隧道')));
 });
 
+test('a devin-cloud window is refused before any write even when the native extension resolves locally', async t => {
+  const f = fixture(t, { cloud: true });
+  await f.activate(f.context);
+  await f.settle();
+  assert.deepEqual(f.updates, [], 'a cloud remote writes no managed settings');
+  assert.equal(f.counts().installed, 0, 'no LS bridge is installed');
+  assert.equal(f.spawns.length, 0, 'the backend is never started');
+  assert.equal(f.remoteCalls().start, 0, 'remote support is not started for a cloud window');
+  assert.ok(f.notices.some(text => text.includes('无法建立到本机连接服务的隧道')),
+    'the refusal surfaces as the fixed remote-support notice');
+});
+
 test('an initially-disabled remote window starts the tunnel only on enable', async t => {
-  const f = fixture(t, { remote: true, config: { enabled: false } });
+  const f = fixture(t, { remote: true, config: { enabled: false }, workingTunnel: true });
   const api = await f.activate(f.context);
   await f.settle();
   assert.equal(f.remoteCalls().start, 0, 'disabled activation installs no process-global wrappers');
@@ -1313,7 +1633,7 @@ test('an initially-disabled remote window starts the tunnel only on enable', asy
 });
 
 test('disable then re-enable restarts remote support on the same window', async t => {
-  const f = fixture(t, { remote: true });
+  const f = fixture(t, { remote: true, workingTunnel: true });
   const api = await f.activate(f.context);
   await f.settle();
   assert.equal(api.status().state, 'ready');
@@ -1323,30 +1643,70 @@ test('disable then re-enable restarts remote support on the same window', async 
   fs.writeFileSync(f.configFile, JSON.stringify(config));
   f.watchers[0]();
   await f.settle();
-  assert.equal(f.remoteCalls().start, 3, 'the support object survives teardown and installs again');
-  assert.equal(f.remoteCalls().ensure, 2);
+  assert.equal(f.remoteCalls().start, 2, 'one eager start plus one lazy restart after teardown stopped the wrappers');
+  assert.equal(f.remoteCalls().ensure, 2, 'each activation preflights the tunnel once');
   assert.equal(api.status().state, 'ready');
 });
 
-test('a failed remote tunnel retries through ensureEnabled without re-running setup', async t => {
+test('a failed tunnel preflight writes no managed settings and a later retry recovers', async t => {
   const f = fixture(t, { remote: true });
-  f.setRemoteEnsure(() => Promise.reject(new Error('tunnel_down')));
   const api = await f.activate(f.context);
   await f.settle();
-  assert.equal(api.status().state, 'unavailable');
-  assert.equal(f.remoteCalls().ensure, 1);
+  assert.equal(f.remoteCalls().ensure, 1, 'the preflight probe ran');
   assert.equal(f.counts().installed, 0);
+  assert.deepEqual(f.updates, [], 'a failed preflight never writes — there is nothing to restore');
+  assert.equal(Object.hasOwn(f.globals.agentEnv['devin-cli'], 'WINDSURF_API_SERVER_URL'), false,
+    'the loopback redirect is never written on a failed bootstrap');
+  assert.equal(api.status(), undefined, 'no ready connection exists after the refusal');
   f.setRemoteEnsure(() => Promise.resolve());
   f.watchers[0]();
   await f.settle();
-  assert.equal(f.remoteCalls().ensure, 2, 'a later enable trigger retries the tunnel');
-  assert.equal(f.remoteCalls().start, 3, 'retry goes through support.start() again');
-  assert.equal(api.status().state, 'ready');
+  assert.equal(f.remoteCalls().ensure, 2, 'a later enable trigger re-runs the idempotent handshake');
+  assert.equal(api.status().state, 'ready', 'the recovered window converges');
+  assert.equal(f.globals.agentEnv['devin-cli'].WINDSURF_API_SERVER_URL, 'http://127.0.0.1:39842');
   f.watchers[0]();
   await f.settle();
   assert.equal(f.remoteCalls().ensure, 2, 'a ready connection stays idempotent');
 });
 
+test('a remote window with null capabilities after install writes nothing and spawns nothing', async t => {
+  const f = fixture(t, { remote: true, missingCapabilities: true, workingTunnel: true });
+  await f.activate(f.context);
+  await f.settle();
+  assert.deepEqual(f.updates, [], 'no capability object means no managed writes at all');
+  assert.equal(f.spawns.length, 0, 'the backend is never started');
+  assert.equal(f.counts().installed, 0);
+  assert.equal(f.remoteCalls().ensure, 0, 'the exec probe is never attempted');
+  assert.ok(f.notices.some(text => text.includes('无法建立到本机连接服务的隧道')),
+    'the refusal surfaces as the fixed remote-support notice');
+});
+
+test('an sshForward wrapper without tunnel capability is never usable', async t => {
+  const f = fixture(t, { remote: true, sshOnly: true, workingTunnel: true });
+  await f.activate(f.context);
+  await f.settle();
+  assert.deepEqual(f.updates, [], 'a spawn-wrapper shape alone never opts into managed writes');
+  assert.equal(f.remoteCalls().ensure, 0, 'the exec probe is not even attempted');
+  assert.equal(f.spawns.length, 0, 'the backend is never started');
+  assert.equal(f.counts().installed, 0);
+});
+
+test('a disable during the deferred tunnel preflight cancels without writes', async t => {
+  const f = fixture(t, { remote: true });
+  let release;
+  f.setRemoteEnsure(() => new Promise(resolve => { release = resolve; }));
+  const activation = f.activate(f.context);
+  await f.settle(30);
+  assert.equal(f.remoteCalls().ensure, 1, 'the preflight is in flight');
+  const disabling = f.commands.get('devinFusionByok.disable')();
+  release();
+  await Promise.allSettled([activation, disabling]);
+  await f.settle();
+  assert.deepEqual(f.updates.filter(key => key === 'devin.acp.agentEnv'), [],
+    'the cancelled preflight never reaches the managed writes');
+  assert.equal(Object.hasOwn(f.globals.agentEnv['devin-cli'], 'WINDSURF_API_SERVER_URL'), false,
+    'a disable mid-handshake leaves the shared settings untouched');
+});
 test('activation rejects an unmarked legacy store without changing it', async t => {
   const f = fixture(t, { legacyStorage: true, config: { updateProxy: 'http://legacy-proxy:9', lastFusionSelection: 'fusion-dfbyok-selected' } });
   const before = fs.readFileSync(f.configFile, 'utf8');

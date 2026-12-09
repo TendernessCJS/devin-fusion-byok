@@ -54,6 +54,44 @@ test('direct mode requires matching service and root', async t => {
   assert.equal(probes, 2);
 });
 
+test('direct mode releases each completed tunnel entry before resolving', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fusion-direct-tunnel-'));
+  fs.writeFileSync(controlFile(root), JSON.stringify({ rootId: 'root-test' }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const children = [];
+  const makeChild = () => {
+    const child = { stdinEnded: 0, stdin: { end() { child.stdinEnded += 1; }, write() {} }, onExit: new Promise(() => {}) };
+    child.stdout = { onDidReceiveMessage(fn) {
+      const subscription = { disposed: false, dispose() { subscription.disposed = true; } };
+      child.stdoutSubscription = subscription;
+      setImmediate(() => fn(Buffer.from('READY:39842:direct\n')));
+      return subscription;
+    } };
+    child.stderr = { onDidReceiveMessage() {
+      const subscription = { disposed: false, dispose() { subscription.disposed = true; } };
+      child.stderrSubscription = subscription;
+      return subscription;
+    } };
+    return child;
+  };
+  const workspace = { getRemoteExecServer: async () => ({ spawn: async () => { const child = makeChild(); children.push(child); return child; } }) };
+  const manager = createRemoteTunnelManager({ root, workspace, port: 39842, vscode: { workspace: {} } });
+  t.after(() => manager.dispose());
+
+  assert.equal(await manager.ensureTunnel('ssh-remote+host'), 39842);
+  assert.equal(children.length, 1);
+  assert.equal(children[0].stdoutSubscription.disposed, true);
+  assert.equal(children[0].stderrSubscription.disposed, true);
+  assert.equal(children[0].stdinEnded, 1);
+  assert.deepEqual(manager.status(), []);
+
+  assert.equal(await manager.ensureTunnel('ssh-remote+host'), 39842);
+  assert.equal(children.length, 2, 'a closed direct entry is never reused');
+  assert.equal(children[1].stdoutSubscription.disposed, true);
+  assert.equal(children[1].stdinEnded, 1);
+  assert.deepEqual(manager.status(), []);
+});
+
 test('SSH spawn and resolver wrappers are scoped, reversible and do not wait for tunnel setup', async () => {
   const vm = require('node:vm'), module = { exports: {} }, calls = [], registrations = [];
   const child = { spawn(...args) { calls.push(args); return 'spawned'; } };
@@ -103,7 +141,7 @@ test('a resolver workspace without getRemoteExecServer keeps the -R path', async
   assert.equal(handle.sshForward, true);
   assert.equal(handle.tunnel, false, 'a missing hidden API must not advertise the exec tunnel');
   assert.equal(handle.resolver, true, 'the resolver wrap still installs without the exec API');
-  assert.equal(await handle.ensureCurrentRemoteWindowTunnel(), 39842, 'the -R path alone still reaches the port');
+  await assert.rejects(handle.ensureCurrentRemoteWindowTunnel(), /remote_exec_unavailable/);
   const failure = handle.errors.find(entry => entry.event === 'remote-exec-unavailable');
   assert.ok(failure && failure.message.includes('getRemoteExecServer'));
   handle.dispose();
@@ -138,8 +176,7 @@ test('SSH -R injection is installed when the vscode API is unavailable', async (
     log: (event, detail) => logs.push({ event, ...detail }) });
   assert.equal(handle.sshForward, true);
   assert.equal(handle.tunnel, false);
-  assert.equal(await handle.ensureCurrentRemoteWindowTunnel(), 39842,
-    'the -R path alone still reaches the port');
+  await assert.rejects(handle.ensureCurrentRemoteWindowTunnel(), /remote_exec_unavailable/);
   assert.ok(handle.errors.some(entry => entry.event === 'remote-exec-unavailable'));
   assert.ok(logs.some(entry => entry.event === 'remote-exec-unavailable'));
   handle.dispose();

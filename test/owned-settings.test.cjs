@@ -75,9 +75,11 @@ test('uninstall restores matching owned settings and retains an exact private ba
   remember(f.receipt, envPath, { exists: false }, managed); saveReceipt(f.receipt);
   const original = `{// comment\n"devin.acp.agentEnv":{"devin-cli":{"WINDSURF_API_SERVER_URL":"${managed}","KEEP":"retained"}},"editor.fontSize":16}`;
   fs.writeFileSync(f.settings, original);
+  fs.chmodSync(f.settings, 0o640);
   assert.deepEqual(uninstall({ extensionPath: f.extensionPath }), { restored: 1, failed: 0 });
   assert.equal(fs.readFileSync(f.settings + '.fusion-byok-before-uninstall', 'utf8'), original);
   assert.equal(fs.statSync(f.settings + '.fusion-byok-before-uninstall').mode & 0o777, 0o600);
+  assert.equal(fs.statSync(f.settings).mode & 0o777, 0o640, 'restoration preserves the original settings permission bits');
   assert.equal(parse(fs.readFileSync(f.settings, 'utf8')).value['devin.acp.agentEnv']['devin-cli'].KEEP, 'retained');
   assert.deepEqual(uninstall({ extensionPath: f.extensionPath }), { restored: 0, failed: 0 });
 });

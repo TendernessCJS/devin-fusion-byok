@@ -47,6 +47,7 @@ async function transferBytes(url, { limit, signal, timeout = 30000, open }) {
       }
       if (response.status !== 200) { await cancel(response); throw new TransferError('http', response.status, response.rateLimitRemaining); }
       if (Number(response.length) > limit) { await cancel(response); throw new TransferError('size'); }
+      if (!response.body) return Buffer.alloc(0);
       const chunks = []; let size = 0;
       try {
         for await (const chunk of response.body) {

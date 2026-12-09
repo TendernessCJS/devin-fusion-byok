@@ -141,6 +141,62 @@ test('idle after a dispatched run consumes the run exactly once', async t => {
   assert.deepEqual(JSON.parse(JSON.stringify(events.filter(e => e.type === 'idle'))), [{ sessionId: 's1', type: 'idle', runId: 'run-1', stopReason: 'end_turn' }]);
 });
 
+test('permission popups are diagnostic-only and the original Goal turn can end normally', async t => {
+  const f = fixture();
+  const handle = f.install({ isEnabled: () => true });
+  t.after(() => handle.dispose());
+  const events = [];
+  handle.setListener(event => events.push(event));
+  const c = connector();
+  f.api.registerConnection(c);
+  await c.sendRequest({ method: 'session/new', params: { sessionId: 's1' } });
+  c.forwardClientRequest(idle('s1'));
+  handle.setGoalOwned('s1', true);
+  handle.dispatch({ sessionId: 's1', runId: 'run-1', revision: 2, prompt: 'work', runsStarted: 1 });
+  c.forwardClientRequest(running('s1'));
+  const permission = { method: 'session/request_permission', params: { sessionId: 's1' } };
+  c.forwardClientRequest(permission);
+  c.forwardClientRequest(permission);
+  assert.equal(handle.sessionStatus('s1'), 'busy', 'a mid-turn permission request does not invalidate the run');
+  assert.deepEqual(JSON.parse(JSON.stringify(f.logs.filter(entry => entry.e === 'goal-permission-observed'))),
+    [{ e: 'goal-permission-observed', d: { method: 'session/request_permission' } }]);
+  c.forwardClientRequest(idle('s1', { stopReason: 'end_turn' }));
+  assert.deepEqual(JSON.parse(JSON.stringify(events.filter(e => e.type === 'idle'))),
+    [{ sessionId: 's1', type: 'idle', runId: 'run-1', stopReason: 'end_turn' }]);
+  assert.equal(events.some(e => e.type === 'interrupted' && e.reason === 'permission'), false);
+});
+
+test('session info flags are diagnostic-only while finishedOutcome remains terminal', async t => {
+  const f = fixture();
+  const handle = f.install({ isEnabled: () => true });
+  t.after(() => handle.dispose());
+  const events = [];
+  handle.setListener(event => events.push(event));
+  const c = connector();
+  f.api.registerConnection(c);
+  await c.sendRequest({ method: 'session/new', params: { sessionId: 's1' } });
+  c.forwardClientRequest(idle('s1'));
+  handle.setGoalOwned('s1', true);
+  handle.dispatch({ sessionId: 's1', runId: 'run-1', revision: 2, prompt: 'work', runsStarted: 1 });
+  c.forwardClientRequest(running('s1'));
+  const info = meta => ({ method: 'session/update', params: { sessionId: 's1',
+    update: { sessionUpdate: 'session_info_update', _meta: meta } } });
+  c.forwardClientRequest(info({ 'cognition.ai/userActionRequired': 'confirm' }));
+  c.forwardClientRequest(info({ 'cognition.ai/inputDisabledReason': 'permission' }));
+  assert.equal(handle.sessionStatus('s1'), 'busy');
+  assert.deepEqual(JSON.parse(JSON.stringify(f.logs.filter(entry => entry.e === 'goal-session-info-observed'))), [
+    { e: 'goal-session-info-observed', d: { trigger: 'action-required' } },
+    { e: 'goal-session-info-observed', d: { trigger: 'input-disabled' } }]);
+  c.forwardClientRequest(idle('s1', { stopReason: 'end_turn' }));
+  assert.equal(handle.sessionStatus('s1'), 'idle');
+
+  handle.dispatch({ sessionId: 's1', runId: 'run-2', revision: 3, prompt: 'again', runsStarted: 2 });
+  c.forwardClientRequest(running('s1'));
+  c.forwardClientRequest(info({ 'cognition.ai/finishedOutcome': 'completed' }));
+  assert.equal(handle.sessionStatus('s1'), 'unknown');
+  assert.ok(events.some(e => e.type === 'interrupted' && e.reason === 'session-inactive'));
+});
+
 test('a dispatch mirrors a synthetic user message without leaking the capability token', async t => {
   const f = fixture();
   const handle = f.install({ isEnabled: () => true });
@@ -279,7 +335,7 @@ test('permission, requires_action, reset methods and disconnect stop usability',
   c.forwardClientRequest(idle('s1'));
   assert.equal(handle.sessionStatus('s1'), 'idle');
   c.forwardClientRequest({ method: 'session/request_permission', params: { sessionId: 's1' } });
-  assert.equal(handle.sessionStatus('s1'), 'unknown');
+  assert.equal(handle.sessionStatus('s1'), 'idle');
   c.forwardClientRequest(idle('s1'));
   await c.sendRequest({ method: 'session/cancel', params: { sessionId: 's1' } });
   assert.equal(handle.sessionStatus('s1'), 'unknown');

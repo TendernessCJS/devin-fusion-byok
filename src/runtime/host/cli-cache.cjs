@@ -14,6 +14,7 @@
 // rewritten in place through the same catalog augmentation the backend
 // applies, after verifying the new payload loses no expected uid and gains at
 // least one.
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -244,6 +245,12 @@ function inspectCliCaches({ dir, expectedUids = [], staleProbe, retire = true, m
   return { expected, entries, rejected, checked: entries.length, coverage };
 }
 
+// Keys are absolute cache file paths; the record is the hash of the augmented
+// payload we last wrote, how many consecutive times that identical payload
+// was written, and the backoff deadline once futility is proven. Module-level
+// so the guard survives across the per-sync refresh calls within one process.
+const writeHistory = new Map();
+
 let tmpSequence = 0;
 function atomicWrite(file, data) {
   const tmp = `${file}.tmp-${process.pid}-${++tmpSequence}`;
@@ -279,28 +286,37 @@ const presentUids = (kind, payload, expected) => ownedIn(kind, payload, expected
 // re-read first and must still hold the exact bytes that were augmented, so a
 // file the CLI refreshed in the meantime is left for the next pass instead of
 // losing whatever it stored.
-function refreshStaleCliCaches({ dir, expectedUids = [], staleProbe, augment, force = false, retire = true, matrixUids = [] } = {}) {
+function refreshStaleCliCaches({ dir, expectedUids = [], staleProbe, augment, force = false, retire = true, matrixUids = [], now = Date.now } = {}) {
   requireDir(dir);
   const { expected, entries, rejected, checked, coverage } = inspectCliCaches({ dir, expectedUids, staleProbe, retire, matrixUids });
-  const refreshed = [], errors = [];
+  const refreshed = [], errors = [], details = [];
   const skipped = rejected.map(entry => ({ name: entry.name, reason: entry.reason }));
   const canAugment = typeof augment === 'function';
+  // Every in-loop skip carries how much work the entry still represents; the
+  // panel and the log both read it, and a bare reason hid a 3-second no-op loop.
+  const skipEntry = (entry, reason) => skipped.push({ name: entry.name, reason,
+    missing: entry.missing.length, stale: (entry.stale || []).length });
   for (const entry of entries) {
-    if (!force && !entry.missing.length && !(entry.stale || []).length) continue;
+    if (!force && !entry.missing.length && !(entry.stale || []).length) {
+      // Nothing left to do means the file converged: drop the record so a
+      // stale backoff level never throttles the next legitimate drift.
+      writeHistory.delete(entry.file);
+      continue;
+    }
     const rpc = rpcFor(entry.name);
-    if (!rpc || !canAugment) { skipped.push({ name: entry.name, reason: 'unsupported' }); continue; }
+    if (!rpc || !canAugment) { skipEntry(entry, 'unsupported'); continue; }
     // Re-read and re-validate before augmenting: the file can have been replaced
     // between the directory scan and now, and a payload that no longer matches
     // the known envelope contract must not be written back over.
     const read = readSupported(entry.file, entry.kind);
-    if (read.code) { skipped.push({ name: entry.name, reason: read.code }); continue; }
+    if (read.code) { skipEntry(entry, read.code); continue; }
     const { envelope, payload, raw } = read;
     // `augment(payload, rpc, report)` may call `report(code)` to say why it left
     // the payload alone. Without that signal an untouched payload is
     // indistinguishable from a completed one.
     let next, reported = [];
     try { next = augment(payload, rpc, code => { if (typeof code === 'string') reported.push(code); }); } catch { next = null; }
-    if (!Buffer.isBuffer(next)) { skipped.push({ name: entry.name, reason: reported[0] || 'augment-failed' }); continue; }
+    if (!Buffer.isBuffer(next)) { skipEntry(entry, reported[0] || 'augment-failed'); continue; }
     // A zero-byte flat result is legal only for the last-own retirement on a
     // model_configs file whose stored uids were all ours — anything else that
     // shrinks to nothing is a transform failure, never a write.
@@ -309,12 +325,12 @@ function refreshStaleCliCaches({ dir, expectedUids = [], staleProbe, augment, fo
       const beforeCheck = flat ? validatePayload(entry.kind, payload, true) : { ok: false };
       const retireable = retire !== false && flat && expected.length === 0 && beforeCheck.ok &&
         beforeCheck.uids.length > 0 && beforeCheck.uids.every(isOwnUid);
-      if (!retireable) { skipped.push({ name: entry.name, reason: reported[0] || 'transform-failed' }); continue; }
+      if (!retireable) { skipEntry(entry, reported[0] || 'transform-failed'); continue; }
     }
     // The augmented bytes must be a real catalog too: a malformed or
     // uid-impersonating result is refused, never written.
     const nextCheck = validatePayload(entry.kind, next, expected.length === 0);
-    if (!nextCheck.ok) { skipped.push({ name: entry.name, reason: nextCheck.code || 'transform-failed' }); continue; }
+    if (!nextCheck.ok) { skipEntry(entry, nextCheck.code || 'transform-failed'); continue; }
     // The non-retirement guard is a hard gate on the final bytes, independent
     // of whatever the augmenter did: when the caller has not asserted the
     // native catalog is authoritative, no stored own uid may leave the file.
@@ -325,7 +341,7 @@ function refreshStaleCliCaches({ dir, expectedUids = [], staleProbe, augment, fo
       // an augmenter that drops a native, mixed or stale own entry while the
       // native catalog is not authoritative is withheld entirely.
       if (ownBefore.ok && ownBefore.uids.some(uid => !after.has(uid))) {
-        skipped.push({ name: entry.name, reason: 'retire-withheld' }); continue;
+        skipEntry(entry, 'retire-withheld'); continue;
       }
     }
     // An emptied list is legitimate only when the emit is empty AND every uid
@@ -333,7 +349,7 @@ function refreshStaleCliCaches({ dir, expectedUids = [], staleProbe, augment, fo
     if (!nextCheck.uids.length && expected.length === 0) {
       const beforeCheck = validatePayload(entry.kind, payload, true);
       if (!beforeCheck.ok || beforeCheck.uids.some(uid => !isOwnUid(uid))) {
-        skipped.push({ name: entry.name, reason: 'transform-failed' }); continue;
+        skipEntry(entry, 'transform-failed'); continue;
       }
     }
     // Rewrite only when the augmented payload loses no expected uid and actually
@@ -346,7 +362,24 @@ function refreshStaleCliCaches({ dir, expectedUids = [], staleProbe, augment, fo
       // rewrite could not do its job, and calling that "nothing to do" is what
       // hid a shape bug where every `user_status` rewrite was a silent no-op.
       const stalled = reported.length && expected.some(uid => !after.has(uid));
-      skipped.push({ name: entry.name, reason: stalled ? reported[0] : 'no-improvement' });
+      skipEntry(entry, stalled ? reported[0] : 'no-improvement');
+      continue;
+    }
+    // Churn guard, measured 2026-12-04: a foreign writer keeps reverting our
+    // augmented payload (team_settings rewritten 473 times in 24 minutes at
+    // the 3 s poll cadence, every write reverted before the next pass). Three
+    // consecutive identical written payloads prove futility, not progress:
+    // back off exponentially (5/10/20 minutes, capped at 30). The comparison
+    // sits below validation deliberately: only an identical *augmented*
+    // payload is throttled, so a legitimately changed output writes at once
+    // even inside the window. `force` (panel button / activation pass)
+    // always bypasses; a different payload resets the record below.
+    const hash = crypto.createHash('sha256').update(next).digest('base64');
+    const record = writeHistory.get(entry.file);
+    const checkedAt = now();
+    if (!force && record?.hash === hash && record.until > checkedAt) {
+      skipEntry(entry, 'churn-backoff');
+      skipped.at(-1).backoffMs = Math.max(0, Math.round(record.until - checkedAt));
       continue;
     }
     try {
@@ -360,24 +393,39 @@ function refreshStaleCliCaches({ dir, expectedUids = [], staleProbe, augment, fo
       let current;
       try { current = fs.readFileSync(entry.file); }
       catch { errors.push({ name: entry.name, code: 'read-failed' }); continue; }
-      if (!current.equals(raw)) { skipped.push({ name: entry.name, reason: 'concurrent-write' }); continue; }
+      if (!current.equals(raw)) { skipEntry(entry, 'concurrent-write'); continue; }
       // The CLI can rewrite the file into an all-native catalog between the
       // scan and now; re-check ownership on the bytes we are about to replace.
       try {
         const freshEnvelope = JSON.parse(current.toString('utf8'));
         const freshOwned = ownedIn(entry.kind, Buffer.from(freshEnvelope.payload, 'base64'), expected);
-        if (!freshOwned.own.length) { skipped.push({ name: entry.name, reason: 'concurrent-write' }); continue; }
-      } catch { skipped.push({ name: entry.name, reason: 'concurrent-write' }); continue; }
+        if (!freshOwned.own.length) { skipEntry(entry, 'concurrent-write'); continue; }
+      } catch { skipEntry(entry, 'concurrent-write'); continue; }
       // `.bak` is the payload this rewrite was derived from, not a fresh read
       // that may already belong to a newer generation.
       atomicWrite(entry.file + '.bak', raw);
-      atomicWrite(entry.file, JSON.stringify({ ...envelope, payload: next.toString('base64') }));
+      const output = JSON.stringify({ ...envelope, payload: next.toString('base64') });
+      atomicWrite(entry.file, output);
+      // The guard tracks the augmented payload, never the envelope: the
+      // foreign writer re-stamps `fetched_at_secs` every cycle, so hashing
+      // the written JSON would never repeat and the loop would slip through.
+      if (record && record.hash === hash) {
+        record.count += 1;
+        if (record.count >= 3) {
+          record.level += 1;
+          record.until = now() + Math.min(300000 * 2 ** (record.level - 1), 1800000);
+        }
+      } else {
+        writeHistory.set(entry.file, { hash, count: 1, until: 0, level: 0 });
+      }
       refreshed.push(entry.name);
+      details.push({ name: entry.name, missing: entry.missing.length, stale: (entry.stale || []).length,
+        injected: entry.missing.length });
     } catch (error) {
       errors.push({ name: entry.name, code: error?.code || 'write-failed' });
     }
   }
-  return { checked, refreshed, skipped, errors, coverage };
+  return { checked, refreshed, details, skipped, errors, coverage };
 }
 
 module.exports = { CACHE_NAME, MAX_CACHE_BYTES, defaultDir,

@@ -53,6 +53,12 @@ Devin 私有接口依赖、ACP/LS 注入、backend 生命周期与关闭、日�
 - **流式 RPC 不设 body 空闲上限**：`/exa.<pkg>.<Name>Service/Stream*` 与 `.../HandleStreaming*` 是长连接推送，事件间隔按分钟计——body 空闲上限换不到保护，只会误杀（3 天 316 次 `forward-timeout`、全部 `phase=body`、约 30 分钟周期、均在 `StreamCascade*ReactiveUpdates`；响应是 pipe 直通不缓冲、客户端断开即 destroy upstream）。`streamingIdleMs` 仅作显式覆盖（测试注入用）；
   `connect`/`headers` 计时器**不变**——不把「上游不可达」拖成永久挂起。改 `forward` 时不得退回对推送流施加普通 idle 超时，也不得放宽前两个阶段的快速失败。
 
+## ACP 附着判定的激活语义（2026-12-04）
+
+- `acp-observer.status.attached` 只表示**本次 observer 安装后**是否 wrap 过新注册连接，不是宿主进程生命周期状态；同一宿主此前附着过、dispose 后重装且无新注册时必须回到 `false`。
+- registry 的 `everAttached()` 仍可作为层内诊断保留，但面板/健康判定不得再消费它，否则停用→启用后会把无观测面的窗口误导向「重载窗口」。
+- `acp-attach-missing` 同样按激活 arm：以 arm 时的注册计数为基线，只看之后是否有新附着；层数归零后重置并在下次 `addLayer` 重新 arm。
+
 ## 架构审查结论（2026-10-26 实测；耦合清单，不是待办清单）
 
 - **激活层没有共享容器**：`shared`/`deps.stores` 已随每激活实例重构整体移除，`test/architecture.test.cjs` 的形状守卫直接禁止 activation 代码里出现 `shared`/`stores` 标识符（注释剥离后扫描）。服务状态私有于各 factory（`catalogSync`/`cacheSync`/`settingsOwner`/`selection`/`continuation`/`panel`/`session`），跨服务只走命名方法；**不要重建任何共享可变对象**，跨 activate 串状态的事故会以「旧实例回调写进新实例」的形式回归。

@@ -43,7 +43,10 @@ function buildCatalog(config = {}, nativeModels = [], allowedUids = null, analys
       modelRanks.set(key, rank);
       const efforts = modelEfforts(model).map(effort => ({ effort, order: effortMetadata(effort).order }))
         .sort((a, b) => a.order - b.order || (String(a.effort) < String(b.effort) ? -1 : String(a.effort) > String(b.effort) ? 1 : 0));
-      efforts.forEach(({ effort }, slot) => effortSlots.set(key + '|' + (effort ?? ''), slot));
+      efforts.forEach(({ effort }, slot) => {
+        if (slot >= BYOK_MODEL_STRIDE) throw new Error('order_rank_overflow');
+        effortSlots.set(key + '|' + (effort ?? ''), slot);
+      });
     });
   }
   // The persisted order is authoritative for BOTH surfaces: this iteration

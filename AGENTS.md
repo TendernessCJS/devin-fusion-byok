@@ -15,6 +15,7 @@ Devin Fusion BYOK：一个 Devin/VSCode 扩展，通过运行时桥接把第三�
 - **CLI 缓存绝不改名、绝不写 `.stale`**（v6 实测会自愈、v1–v5 不会，自愈时机不可依赖；改名仍可能把 picker 打空）；`model_configs*` 可写性按文件内容判定，不按代际白名单——合法信封的未来代际照常重写。
 - **日志禁止**写入 `apiKey`、控制令牌、`authorization` 头、对话正文。
 - **永不向 `upstream` 推送**；`origin` 才是推送目标。
+- **未收到用户明确的 bump / 发版指令就不改 `package.json` 的 `version`**；同一版本可反复覆盖安装做本地验证（会重启扩展宿主），但不得顺手 push、打 tag 或发 Release。判据见 `.devin/rules/upstream-fork-release.md`「本地迭代」。
 
 ## 主题卷索引（按需加载）
 

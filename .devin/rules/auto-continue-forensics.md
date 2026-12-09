@@ -52,6 +52,12 @@ description: 自动继续（auto-continue）的实测依据与判据——`sessi
 
 `decideContinuation(facts)` 是唯一资格判定：输入只有快照 primitive（enabled/suppressed/retryDisallowed/开关/匹配布尔/stopReason/textChars/toolCalls/hasPendingPlan/planProgressed），输出 `{decision, reason, stalledPlan}`，无 turn 引用、无日志/计时器副作用。三个入口（v1 resolve、v1 reject、v2 `state_update` idle）各保留原位生命周期 guard（disposed/active/turn 归属/generation/stopReason 缺失/cancelled/refusal），guard 通过后统一走 `evaluateTurn` 归一化事实。边界：reject 仍只认 generic（含可选句号）/timeout 原文，不拓宽到尾部匹配，也绝不进 plan 链；`plan-no-progress` 的 `auto-continue-stopped` 副作用在编排层（stalledPlan 时恰好一次）；`scheduleAuto` 的次数/时间预算、结算、合成乐观消息全部留在执行层，不进纯判断。
 
+## 2026-12-03 Goal 侧对齐：同一批中途信号不再作废运行
+
+- 判据与 2026-11-05 相同：`session/request_permission`、elicitation、`userActionRequired`、`inputDisabledReason` 都是原轮仍可能继续推进的中途信号；Goal 只写去重诊断 `goal-permission-observed` / `goal-session-info-observed`，不得 `clearRun`、置 `unknown` 或发 `interrupted`。
+- 终止面保持不变：`finishedOutcome`（`completed/stopped/suspended/expired`）、`state_update` 的 `requires_action` / `cancelled` / `refusal`、reset method 与断连仍使 Goal 失效或暂停。
+- `AUTO_RESUME_REASONS` 增加 `session-unavailable`，消除 direct dispatch、定时续跑与 retry 三条恢复路径的恢复能力差异。
+
 ## 残留（未定，不要据此直接改行为）
 
 - v2 `state_update` 的 `requires_action`/`refusal`/`cancelled` 仍是取消因子，真机 0 次命中（2026-11-05 全量统计），暂不动；若复现显示 `requires_action` 同样是中途信号，再按权限弹窗的先例讨论。

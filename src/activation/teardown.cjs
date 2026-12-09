@@ -12,6 +12,8 @@ async function teardown(state, { continuation, catalogSync }) {
   try { state.proxyPushAbort?.abort(); } catch {}
   try { state.proxySubscription?.dispose?.(); } catch {}
   state.proxySubscription = undefined;
+  try { state.backendWatchdog?.stop(); } catch {}
+  state.backendWatchdog = undefined;
   // The dedupe key names a backend instance, not the config: a replacement
   // backend must never inherit "already pushed".
   state.proxyPushedKey = undefined;

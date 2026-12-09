@@ -20,7 +20,7 @@ function createStreamProcessor({ id, uid, chat, emit, scope = null, onSkip = () 
   let usage = null;
   let finishedResult = null;
   const getCall = (index, itemId) => {
-    const key = index ?? itemIndexes.get(itemId) ?? itemId;
+    const key = itemIndexes.get(itemId) ?? index ?? itemId;
     if (key === undefined) {
       const err = new Error('Tool call has no index');
       err.code = 'upstream_invalid_tool';

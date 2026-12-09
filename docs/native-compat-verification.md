@@ -29,8 +29,10 @@ npm run verify -- --with-tests    # 追加窄测（含从当前 bundle 抽取 AC
 | 3.12.59 | 2026-11-13 上午 | `ok`，`missing {}` | `ok`，`appVersion 3.12.59` | 130 / 0 / 0 | 1764 全绿 | 兼容；未发现需适配的实现改动；installed 差异为空目录残留，判定已降为 WARN（见下） |
 | 3.14.30825 | 2026-11-19 上午 | `ok`，`missing {}` | `ok`，`appVersion 3.14.30825`（probe 8），已安装身份 `ok` | 130 / 0 / 0（改动前 `verify --with-tests`） | 1954 全绿（改动后，含新增回归） | 仅诊断标记适配：informational `model_configs_v6` → `model_configs_v7`、`PROBE_VERSION` 8 → 9；缓存写入资格与运行时行为未变 |
 | 3.14.30833 | 2026-11-21 21:30 | `ok`，`missing {}` | `ok`，`appVersion 3.14.30833`（probe 9），已安装身份 `ok` | 130 / 0 / 0 | 1971 全绿 | 无需适配：CLI 仍为 `model_configs_v7`（无 v8），五产物 REQUIRED 全命中，`PROBE_VERSION` 保持 9 |
+| 3.16.11 | 2026-12-03 | `ok`，`missing {}`（五产物，代码表 probe 12） | `ok`，`appVersion 3.16.11`（0.7.6 起缓存 probe 12；0.7.7 装后实测 `probe 12 / status ok / missing {} / informational {}`） | 148 / 0 / 0 | 2120 全绿 | 已适配：独立 chat bundle 删除，六个 `cognition.ai/*` `_meta` 锚点并入 acp；完整审查新增 exthost 产物与 desktop `userStatusProtoBinaryBase64`；mapper 测试锚点改为形状捕获；child-LS 桥接与 `devin.refreshUserStatus` 死标记已拆，`PROBE_VERSION` 9 → 12 |
+| 3.16.16 | 2026-12-04 | `ok`，`missing {}`（五产物，probe 12 不变） | `ok`，`appVersion 3.16.16`（0.7.9 装后实测 `probe 12 / status ok / missing {} / informational {}`） | 148 / 0 / 0 | 2130 全绿（0.7.9 基线） | 无需适配：五产物指纹全变但 REQUIRED/INFORMATIONAL 全命中，ACP 锚点出现次数与 3.16.11 逐项相同；变更面在该 bundle 之外。CLI 仍 `model_configs_v7`，`PROBE_VERSION` 保持 12 |
 
-3.12.x 四版共同的稳态项：informational 只有 `desktop: devin.refreshUserStatus`（3.12.17 起官方删除该命令，插件已不再调用，缺失是稳态不是漂移），`catalog-unknown.json` 均不存在。
+3.12.x 四版共同的稳态项：informational 只有 `desktop: devin.refreshUserStatus`（3.12.17 起官方删除该命令，插件已不再调用，缺失是稳态不是漂移），`catalog-unknown.json` 均不存在。**该标记已于 2026-12-03 整条拆除**（零决策价值），此后 desktop 的 informational 档为空。
 
 ## 3.12.43 产物指纹（2026-11-10）
 
@@ -126,6 +128,48 @@ npm run verify -- --with-tests    # 追加窄测（含从当前 bundle 抽取 AC
 | desktop | `…/out/vs/workbench/workbench.desktop.main.js` | 23,737,766 | `49af90c4c10b0d49501f8c12125f71970e036d13d1fb6c87bfdd23ecf72f8ec8` |
 | chat | `…/out/vs/workbench/windsurf-chat-client/index.js` | 37,538,824 | `c58fb4d8a47728d05dada330ebfc49e0680b85120ee569124b144b1160b50a70` |
 | acp | `…/extensions/windsurf/dist/extension.js` | 6,562,629 | `72c8248e2dad213ea663a8f88e825b7b475040931e10e0fd1fbdb20a900c43c2` |
+
+## 3.16.11 产物指纹（2026-12-03）
+
+| 产物 | 路径 | 字节 | sha256 |
+| --- | --- | --- | --- |
+| cli | `…/extensions/windsurf/devin/bin/devin` | 241,485,328 | `28108340c0b4c3ae06caaa1591ab8b6b3b59231be3bfbc5069ad707eae6ff3a0` |
+| ls | `…/extensions/windsurf/bin/language_server_macos_arm` | 139,486,752 | `35093a12d7f65c942ff3e588b02b6cc7092f72aeb6d2b27cd3debaf44ce0b10b` |
+| desktop | `…/out/vs/workbench/workbench.desktop.main.js` | 24,055,833 | `6a8b9b35f5757d40896ca2624272a969292604c4a1cf6bc29df0f0e5e2fe01d9` |
+| acp | `…/extensions/windsurf/dist/extension.js` | 6,956,850 | `73d046b210f99140c0276c6053ef32c9b72380a31c2041389d16f776733bd541` |
+| exthost | `…/out/vs/workbench/api/node/extensionHostProcess.js` | 2,647,422 | `7e1bec4106bcfc0373f9ef15b8e25e1b65412e12a34d83da8f7ab30f157df721` |
+
+独立 chat bundle（`…/out/vs/workbench/windsurf-chat-client/index.js`）已在 3.16.11 删除。六个 `cognition.ai/*` `_meta` 键仍存在且各 1 次命中于 acp `dist/extension.js`：`subagent_context`、`auth`、`finishedOutcome`、`abort`、`clientMessageId`、`isOptimistic`。桌面主 bundle 的 zod `_meta` schema 与 `devin-webapp-host/assets` 的内容哈希 chunk 都不作锚点；因此 chat 档并入 acp，`PROBE_VERSION` 9 → 10。
+
+## 3.16.11 完整审查实证（2026-12-03）
+
+- `setChildLanguageServerInfo` 已移除：`ChildLanguageServer` 与 `worktreeLsGroupInfo` 在整个 app 内均 0 命中，不是改名而是整段移除；`vscode.windsurfLanguageServer` 只剩 `{setPort, setCsrfToken, version}`。child-LS 守卫分支已整段删除（2026-12-03）；上游若恢复该 API，从 git 历史恢复桥接并补回归测试。
+- 隐藏 API 定义集中在 exthost `out/vs/workbench/api/node/extensionHostProcess.js`：`windsurfLanguageServer`、`windsurfAuth`、`windsurfAcp` 与 `workspace.getRemoteExecServer`。`userStatusProtoBinaryBase64` 在 exthost 0 命中、desktop 3 次、acp 1 次，因此校验锚点放在 desktop；五产物探针先升为 `PROBE_VERSION` 11，删除 `devin.refreshUserStatus` 死标记后为 12。
+- 3.16.11 新增随包扩展 `windsurf-remote-devin`（authority `devin-cloud`，activationEvents `onResolveRemoteAuthority:devin-cloud`，main `./dist/extension`）。本扩展不支持该远端面，按 fail-closed 处理：`start()` 直接跳过并记 `remote-cloud-unsupported`，不进入隧道安装。
+- webapp 已改用 rolldown 打包（`chunk-rolldown-runtime-*`）；压缩名会随版本漂移，bundle 抽取一律按形状捕获，不写死压缩标识符。
+- 本机 `sessions.db` 已 25 GB；`tool_call_state` 112,726 行。按既有归属查询路径走 covering index scan，实测 <10 ms；不要恢复 `message_nodes` 按 `message_id` 反查归属。
+
+## 3.16.16 产物指纹（2026-12-04）
+
+| 产物 | 路径 | 字节 | sha256 |
+| --- | --- | --- | --- |
+| cli | `…/extensions/windsurf/devin/bin/devin` | 242,226,512 | `c2d1dff469258be50c408d8eb36b901a4130c7f475ccd2ff6be7bad2c057a6b6` |
+| ls | `…/extensions/windsurf/bin/language_server_macos_arm` | 139,486,752 | `230c8c1542163d743aeb7ebcb3ca3f5958de8d9d633013718233eead4f9f7204` |
+| desktop | `…/out/vs/workbench/workbench.desktop.main.js` | 24,055,985 | `6cf4b9b1f49520c0454f8e59721e655b3930604f17d037d625f041fee679ceb6` |
+| acp | `…/extensions/windsurf/dist/extension.js` | 6,956,905 | `65c5e4c0547d6e26e5a0de08a5306aee50501e488dee89de2e0fcbb002730108` |
+| exthost | `…/out/vs/workbench/api/node/extensionHostProcess.js` | 2,647,427 | `548d4ae245a1e47c3e592b4e4c76736d117a6cfb1e81776aacb3bd602c0c6980` |
+
+与 3.16.11 的差值：cli +741,184、desktop +152、acp +55、exthost +5；ls 字节数相同（139,486,752）但 sha256 已变，属同尺寸内容改动——**只看 size+mtime 的 `stat` 层若 mtime 也相同会误判复用，本轮 mtime 已变，`signature` 层亦独立命中**。
+
+ACP bundle 的关键锚点出现次数（`grep -o` 计数）与 3.16.11 逐项相同，说明 ACP 面未变、变更落在该 bundle 的其他位置：
+
+`cognition.ai/subagent_context` 28 · `clientMessageId` 59 · `isOptimistic` 60 · `reconnectingMaxDelay` 16 · `session/set_config_option` 1 · `windsurfAuth` 10 · `setAuthStatus` 7 · `userStatusProtoBinaryBase64` 1 · `windsurfAcp` 6 · `registerConnection` 1 · `updateConnection` 5 · `setChildLanguageServerInfo` 0。
+
+3.16.16 的 release notes 与插件面无交集（音频播放、Design Mode `Cmd+Enter`、Cloud 设置项、Markdown 预览、非聚焦窗口 CPU），逐条核对后无适配项；`audio/` 在 cli/ls/desktop/acp/exthost 中的命中全部来自 mime 类型表（`audio/mpeg`、`audio/ogg` 等），**没有出现新的附件通道**，因此「音频只是 UI 播放」而非新的请求字段面。
+
+运行态实测（0.7.9 × 3.16.16，`window1`）：`host-build 27378 / 0.7.9`、`remote-support-probe installed:true`、`ls bridge ready 55309 -> 55359`、`upstream-push ok (ls-arg)`、`native-contract-ok appVersion 3.16.16`、`auth-status 695306 → 999349（own 0 → 1044）`、`acp-models` 两次均 `1337 / own 447 / plain 24 / fusion 423`、`native-push 827`；`catalog-unknown.json` 不存在。探针未改标记表，`PROBE_VERSION` 保持 12。
+
+app 重启（`06:47:24` 本地）后 backend `pid 24578`（`22:41:19Z` 启动）被复用而非重启：`/health` 的 `version`/`sourceId`/`rootId` 与新安装一致时 `ensureBackend` 直接沿用（`src/activation/backend-handshake.cjs`），属设计行为，不是进程泄漏。
 
 ## 官方 Fusion 组合的变更与注入边界（2026-11-13）
 

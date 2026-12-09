@@ -13,7 +13,9 @@ const { resolveEffectiveOriginWhenAvailable } = require('./effective-origin.cjs'
 const { ensureBackend } = require('./backend-handshake.cjs');
 const { safeError, RuntimeError } = require('./errors.cjs');
 const { translator } = require('../i18n/index.cjs');
-const { describeError, createRemoteSupport, probeRemoteSupport } = require('./remote-support.cjs');
+const { describeError, createRemoteSupport, probeRemoteSupport, isCloudRemote } = require('./remote-support.cjs');
+const { authStorePath } = require('../runtime/host/auth-store.cjs');
+const { createBackendWatchdog } = require('../runtime/host/backend-watchdog.cjs');
 const { updateConfig } = require('../config/store.cjs');
 const { isHostDisabled } = require('../lifecycle/host-disabled.cjs');
 const { teardown } = require('./teardown.cjs');
@@ -38,7 +40,7 @@ function serializePush(state, task) {
   return run;
 }
 
-async function pushConfiguredUpstream({ root, vscode, log, state, signal, shouldContinue = () => true, isLive = () => true }) {
+async function pushConfiguredUpstream({ root, vscode, log, state, signal, delays, shouldContinue = () => true, isLive = () => true }) {
   // A liveness check that can no longer be answered (storage gone, config
   // unreadable) is indistinguishable from a dead activation — never publish.
   const cancelled = () => {
@@ -64,7 +66,7 @@ async function pushConfiguredUpstream({ root, vscode, log, state, signal, should
     log('origin-ls-rejected', { dropped: info?.dropped });
   };
   try {
-    const effective = await resolveEffectiveOriginWhenAvailable({ vscode, signal, shouldContinue, onDiag });
+    const effective = await resolveEffectiveOriginWhenAvailable({ vscode, signal, shouldContinue, onDiag, delays });
     if (cancelled()) { skipped(); return; }
     // The dedupe key lives in memory only — compared, never logged or written.
     const key = `${state?.activationGeneration}${effective.origin ?? ''}${effective.source}`;
@@ -82,6 +84,9 @@ async function pushConfiguredUpstream({ root, vscode, log, state, signal, should
       // unanswerable from the log. Only flags and enums are recorded — never the host.
       if (result.ok) log('upstream-push', { ok: true, custom: result.custom === true, source: effective.source });
       else log('upstream-push', { ok: false, reason: result.reason, source: effective.source, ...(result.code ? { code: result.code } : {}), ...(result.detail ? { detail: result.detail } : {}) });
+      // The commit result is the trigger's answer: recovery flows gate on it,
+      // while a cancellation deliberately stays undefined (not a failure).
+      return result;
     });
   } catch { if (!cancelled()) log('upstream-push', { ok: false, reason: 'unavailable' }); else skipped(); }
 }
@@ -134,7 +139,6 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
     proxyLatestResult: undefined, proxyPushedKey: undefined, proxySubscription: undefined,
   };
   let backendStatus = 'stopped', disablePromise = null, enableQueue = Promise.resolve();
-  let acpSeq = 0, acpOwnModels = 0;
   const isLive = () => live(state, config);
   const isDisposed = () => state.activationDisposed;
   const isSuperseded = generation => superseded(state, config, generation);
@@ -142,7 +146,16 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
   const isReconcileHalted = () => state.reconcileHalted;
   const status = () => state.connection?.status;
   const backendStatusValue = () => backendStatus;
-  const acpObservation = () => ({ seq: acpSeq, ownModels: acpOwnModels });
+  // Counts come from the observer instance itself rather than closure
+  // variables: a disposed-then-reinstalled observer starts blank, which is
+  // exactly what the injection-health predicate needs to tell a fresh
+  // generation apart from a proven one.
+  const acpObservation = () => {
+    try {
+      const status = state.acpObserver?.status;
+      return { seq: status?.responses ?? 0, ownModels: status?.last?.ownModels ?? 0, attached: status?.attached === true };
+    } catch { return { seq: 0, ownModels: 0, attached: false }; }
+  };
   const nativeContract = () => state.nativeContract || null;
   const publishPanel = () => { try { void Promise.resolve(onPublish?.()).catch(() => {}); } catch {} };
 
@@ -161,10 +174,12 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
         isEnabled: () => isLive() });
     } catch (error) { log('remote-support-unavailable', describeError(error)); }
     state.remoteSupport = remoteSupport;
-    if (config().enabled !== false && remoteWindow) void remoteSupport?.start();
+    if (remoteWindow) { if (config().enabled !== false) void remoteSupport?.start(); }
     // Local windows keep the wrappers out but still report whether this host can
     // be patched at all — otherwise the first remote window is where it fails.
-    else if (config().enabled !== false) void probeRemoteSupport({ vscode, root, nativeMain, log });
+    // The probe is a read-only diagnostic, so it must not depend on the switch:
+    // an activation that started disabled would otherwise stay unprobed forever.
+    else void probeRemoteSupport({ vscode, root, nativeMain, log });
   };
 
   const ensureEnabled = () => {
@@ -176,12 +191,7 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
       if (disabling) { try { await disabling; } catch {} }
       if (!isLive()) return;
       const existing = state.connection;
-      if (existing) {
-        // A remote connection that lost its tunnel retries the tunnel alone —
-        // backend and settings are already in place.
-        if (existing.status?.state === 'unavailable' && typeof existing.retry === 'function') return existing.retry();
-        return;
-      }
+      if (existing) return;
       return enable();
     });
     enableQueue = operation.catch(() => {});
@@ -189,8 +199,27 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
   };
 
   async function enable() {
-    settingsOwner.openWrites();
     const generation = ++state.activationGeneration;
+    // The remote/native split is decided before any managed write or backend
+    // work: a window that can never be supported must fail with the settings
+    // untouched, not write the loopback redirect first and roll it back after.
+    const remoteName = vscode.env?.remoteName;
+    const native = vscode.extensions.getExtension('codeium.windsurf');
+    const support = state.remoteSupport;
+    if (isCloudRemote(remoteName)) throw new RuntimeError('remote_support_unavailable');
+    if (!native) {
+      if (!remoteName) throw new Error('未找到 Devin 原生扩展'); // i18n-data: matched by activation/errors.cjs safeError
+      // Remote window: the native extension runs on the remote side, so no
+      // catalog injection is possible — the only deliverable is the reverse
+      // tunnel plus the agentEnv write. Check capability before writing.
+      if (!support?.capabilities?.()) await support?.start?.();
+      if (isSuperseded(generation)) return;
+      // Capabilities are not a handshake: sshForward is merely a spawn
+      // wrapper shape, so only an actual tunnel capability opts this window
+      // into the managed redirect. The exec probe itself runs below, after
+      // the backend gate and before the first managed write.
+      if (support?.capabilities?.()?.tunnel !== true) throw new RuntimeError('remote_support_unavailable');
+    }
     state.runtimeWaitAbort?.abort();
     const waiting = new AbortController(); state.runtimeWaitAbort = waiting;
     backendStatus = 'starting';
@@ -222,15 +251,15 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
     // One convergence discipline for every sync: enqueue, then keep reading
     // the newest settled result. A superseded intermediate generation is not
     // a failure — the latest settled result is authoritative.
-    const syncProxy = async ({ force = false } = {}) => {
+    const syncProxy = async ({ force = false, signal = waiting.signal } = {}) => {
       if (force) state.proxyPushedKey = undefined;
-      void pushConfiguredProxy({ root, vscode, log, state, env, signal: waiting.signal,
+      void pushConfiguredProxy({ root, vscode, log, state, env, signal,
         shouldContinue: () => !isSuperseded(generation) && config().enabled !== false, isLive });
       let selected, result;
       do {
         selected = state.proxyLatestResult;
         result = await selected;
-      } while (!isSuperseded(generation) && isLive() && selected !== state.proxyLatestResult);
+      } while (!signal?.aborted && !isSuperseded(generation) && isLive() && selected !== state.proxyLatestResult);
       return result;
     };
     const outcome = await Promise.race([
@@ -268,6 +297,18 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
     const proxyResult = await syncProxy({ force: true });
     if (isSuperseded(generation)) return;
     if (!proxyResult.ok) throw new RuntimeError('proxy_unavailable');
+    // Remote preflight: the tunnel must be proven before the first managed
+    // write — a failed bootstrap here must never touch shared global settings
+    // (another window may own them), it simply never writes at all.
+    if (!native) {
+      try { await support.ensureCurrentRemoteWindowTunnel(); } catch {
+        if (isSuperseded(generation) || !isLive()) return;
+        backendStatus = 'remote_support_unavailable'; publishPanel();
+        throw new RuntimeError('remote_support_unavailable');
+      }
+      if (isSuperseded(generation) || !isLive()) return;
+    }
+    settingsOwner.openWrites();
     // The subscription lives before the remote/native split so remote windows
     // (which share this backend) get hot updates too. workspace-level values
     // are never read: every event re-resolves the global value, and an
@@ -316,57 +357,16 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
       throw error;
     }
     if (isSuperseded(generation)) return;
-    const native = vscode.extensions.getExtension('codeium.windsurf');
     if (!native) {
-      if (!vscode.env?.remoteName) throw new Error('未找到 Devin 原生扩展'); // i18n-data: matched by activation/errors.cjs safeError
-      // Remote window: the native extension runs on the remote side, so no
-      // catalog injection is possible — the only deliverable here is the
-      // reverse tunnel plus the agentEnv write that already happened above.
-      const support = state.remoteSupport;
-      if (!support?.capabilities?.()) await support?.start?.();
-      if (isSuperseded(generation)) return;
-      // With neither the SSH -R path nor the exec-server tunnel usable the
-      // agentEnv write above would point the remote CLI at a dead loopback —
-      // roll the managed settings back instead of stranding it.
-      const capabilities = support?.capabilities?.() || null;
-      if (!capabilities || (capabilities.sshForward === false && capabilities.tunnel === false)) {
-        const drained = await settingsOwner.drainWrites();
-        try { await settingsOwner.restore({ keepReceipt: drained === false }); log('settings-restored', { reason: 'remote-support-unavailable' }); }
-        catch { log('settings-restore-failed'); }
-        throw new RuntimeError('remote_support_unavailable');
-      }
-      let remoteState = 'connecting';
-      let connecting = null;
-      const connect = () => {
-        if (!support) { remoteState = 'unavailable'; return Promise.reject(new Error('remote_support_unavailable')); }
-        if (remoteState === 'disposed' || state.connection !== connection) return Promise.resolve();
-        if (connecting) return connecting;
-        remoteState = 'connecting';
-        connecting = (async () => {
-          try {
-            await support.start();
-            await support.ensureCurrentRemoteWindowTunnel();
-            if (remoteState === 'disposed' || state.connection !== connection) return;
-            remoteState = 'ready';
-          } catch (error) {
-            if (remoteState !== 'disposed' && state.connection === connection) remoteState = 'unavailable';
-            log('remote-tunnel-unavailable', describeError(error));
-            throw error;
-          } finally { connecting = null; }
-        })();
-        return connecting;
-      };
-      const connection = state.connection = {
-        get status() { return { state: remoteState, tunnels: support?.status?.() || [] }; },
-        retry() { return connect(); },
-        dispose() { remoteState = 'disposed'; },
+      // Only publish a ready connection after the tunnel and managed writes succeeded.
+      state.connection = {
+        get status() { return { state: 'ready', tunnels: support.status?.() || [] }; },
+        dispose() {},
       };
       // No LS bridge and no auth-status hook run on this side, so the desktop
       // catalog can never be observed here: say so instead of polling forever.
       catalogSync.markUnsupported();
-      if (!support) remoteState = 'unavailable';
-      else void connect().catch(() => {});
-      log('activated-remote', { tunnel: Boolean(support) });
+      log('activated-remote', { tunnel: true });
       return;
     }
     const injected = await installLsInjection({ nativeMainPath: path.resolve(native.extensionPath, native.packageJSON.main),
@@ -381,13 +381,15 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
     // Backend is ready now: align its forward target with the effective
     // upstream origin, and keep it aligned on later setting changes. The
     // subscription is registered once per extension context, not per enable.
-    const triggerPush = () => {
+    const triggerPush = ({ signal, immediate = false } = {}) => {
       // A newer trigger supersedes any in-flight resolution window.
       const pushGeneration = (state.upstreamPushGeneration = (state.upstreamPushGeneration || 0) + 1);
       try { state.upstreamPushAbort?.abort(); } catch {}
       const controller = new AbortController();
       state.upstreamPushAbort = controller;
-      return pushConfiguredUpstream({ root, vscode, log, state, signal: controller.signal,
+      const composite = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+      return pushConfiguredUpstream({ root, vscode, log, state, signal: composite,
+        delays: immediate ? [] : undefined,
         shouldContinue: () => isLive() && state.upstreamPushGeneration === pushGeneration,
         isLive });
     };
@@ -402,10 +404,53 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
       });
       if (state.upstreamSubscription) subscriptions.push(state.upstreamSubscription);
     }
+    // One watchdog per generation, created only after the backend gate has
+    // passed, this generation is still live, and the single writers for both
+    // bootstrap pushes exist. Remote windows return above and never reach
+    // this line — they share the backend but do not own it. start()
+    // deliberately skips the immediate probe: activation just put the backend
+    // under its heaviest load. A restart is not adoption: the replacement is
+    // proxy-cold and originless, so the recovery path re-runs both bootstrap
+    // pushes through the same serialised writers before the health is
+    // accepted. Origin goes first so forwarding never opens onto the default
+    // upstream; `immediate` skips the LS-discovery backoff because a watchdog
+    // restart happens long after the host's own LS is up, and the whole
+    // recovery must fit the restart budget. `upstream_unavailable` is a local
+    // verdict consumed only by the watchdog's restart-result code — it never
+    // reaches safeError or the UI.
+    try { state.backendWatchdog?.stop(); } catch {}
+    state.backendWatchdog = undefined;
+    if (isLive()) {
+      const recoverBackend = async options => {
+        const { signal } = options;
+        const cancelled = () => signal.aborted || isSuperseded(generation) || !isLive();
+        if (cancelled()) throw new RuntimeError('cancelled');
+        const health = await ensureBackend(options);
+        if (cancelled()) throw new RuntimeError('cancelled');
+        state.upstreamPushedKey = undefined;
+        const origin = await triggerPush({ signal, immediate: true });
+        if (cancelled()) throw new RuntimeError('cancelled');
+        if (!origin?.ok) throw new RuntimeError('upstream_unavailable');
+        const proxy = await syncProxy({ force: true, signal });
+        if (cancelled()) throw new RuntimeError('cancelled');
+        if (!proxy?.ok) throw new RuntimeError('proxy_unavailable');
+        return health;
+      };
+      const watchdog = createBackendWatchdog({ root, extensionPath, log, ensure: recoverBackend });
+      state.backendWatchdog = watchdog;
+      watchdog.start();
+    }
     try {
       state.authStatus?.dispose?.();
+      // root is this session's proven storage path (it is logged as the
+      // activation storage), so it is the primary source; the Uri shape is
+      // only a fallback — a host whose Uri object fails the shape check would
+      // otherwise never even attempt the disk replay.
+      const storeDbPath = authStorePath(root) || authStorePath(context?.globalStorageUri);
+      if (!storeDbPath) log('auth-store-path-unresolved', { uri: Boolean(context?.globalStorageUri) });
       state.authStatus = installAuthStatusInjection({ nativeMainPath: nativeMain, getCatalog: catalog, log,
         isEnabled: () => !isSuperseded(generation) && !state.activationDisposed,
+        authStoreDbPath: storeDbPath,
         onNativeModels: entries => { try { catalogSync.observeModels(entries); } catch {} } });
       // A foreign wrapper that won the method after our install leaves the hook
       // deaf; there is no publication status to degrade anymore, so the only
@@ -414,9 +459,51 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
     } catch {
       log('auth-status-injection-unavailable');
     }
-    try { if (nativeMain) { state.acpObserver?.dispose?.(); state.acpObserver = installAcpObserver({ nativeMainPath: nativeMain, log, onModels: counts => { acpSeq++; acpOwnModels = counts.ownModels; } }); } }
+    try { if (nativeMain) { state.acpObserver?.dispose?.(); state.acpObserver = installAcpObserver({ nativeMainPath: nativeMain, log }); } }
     catch { log('acp-observer-error'); }
     catalogSync.start();
+    // 停用期间原生会用自己的目录写这份存储，启用后必须主动补写一次，
+    // 否则 picker 要等下一次经钩子的原生写才恢复。回放必须等目录首次进入权威状态，
+    // 而不是等首次同步落地：backend 冷启动时首次同步会在几毫秒内以 unavailable
+    // 快速落空（2026-12-04 实测 3ms、count 0），权威同步几秒后才到；拿首次落地
+    // 当信号会把 fusion 矩阵还没同步回来的半成品目录写进 picker 闸门。权威迟迟
+    // 不到不能无限等——超时按 catalog-not-ready 放弃，本代不再回放。
+    const replayHandle = state.authStatus;
+    let authoritativeReady;
+    try { authoritativeReady = catalogSync.whenAuthoritative(); } catch { authoritativeReady = null; }
+    let replaySettled = false;
+    const replayTimeout = setTimeout(() => {
+      if (replaySettled) return;
+      replaySettled = true;
+      // A torn-down generation stays silent: the skip verdict describes an
+      // activation that is still alive but never got an authoritative catalog.
+      if (!replayHandle || !isLive() || isSuperseded(generation) || state.authStatus !== replayHandle) return;
+      log('auth-status-refresh-skipped', { reason: 'catalog-not-ready' });
+    }, 15000);
+    replayTimeout.unref?.();
+    const fire = async () => {
+      if (replaySettled) return;
+      replaySettled = true;
+      clearTimeout(replayTimeout);
+      if (!replayHandle || !isLive() || isSuperseded(generation) || state.authStatus !== replayHandle) return;
+      try {
+        // The write may settle asynchronously; the skip verdict is logged only
+        // if this generation still owns the hook when the outcome lands.
+        const replayed = await replayHandle.refresh?.();
+        if (!isLive() || isSuperseded(generation) || state.authStatus !== replayHandle) return;
+        if (replayed && replayed.ok === false && replayed.reason) {
+          // Every verdict is logged — including no-capture, which now carries
+          // the store read detail (locked/missing/no-path/…) so the silent
+          // 13/13 activations become diagnosable. Reason strings only: never
+          // the value itself.
+          const full = { reason: replayed.reason };
+          if (typeof replayed.store === 'string') full.store = replayed.store;
+          if (replayed.source === 'store') full.source = replayed.source;
+          log('auth-status-refresh-skipped', full);
+        }
+      } catch {}
+    };
+    if (authoritativeReady) void Promise.resolve(authoritativeReady).then(fire).catch(() => {});
     log('activated', { nativeVersion: native.packageJSON.version, storage: root });
     // Post-activation drift probe: async and unobserved by the flow; the
     // result is surfaced through `state.nativeContract` for the panel.

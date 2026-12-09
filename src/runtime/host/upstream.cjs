@@ -1,41 +1,10 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
-const http = require('node:http');
 const { rootIdentity, controlFile } = require('../contract.cjs');
 const { PORT } = require('../port.cjs');
 const { isConnectionFailure } = require('./retry.cjs');
-// Control-plane default transport. The previous backend shares our port, so a
-// pooled socket in this process can answer with the *old* instance's /health
-// while the control file already belongs to the new one — and headers cannot
-// disable pooling (undici ignores `connection: 'close'` for reuse, verified on
-// Node 24). `agent: false` gives every attempt an independent TCP connection,
-// shrinking "old instance answered" to a genuine timing window.
-function httpFetch(url, init = {}) {
-  return new Promise((resolve, reject) => {
-    const request = http.request(url, { method: init.method || 'GET', agent: false, headers: init.headers }, response => {
-      const chunks = [];
-      response.on('data', chunk => chunks.push(chunk));
-      response.on('end', () => {
-        const text = Buffer.concat(chunks).toString('utf8');
-        resolve({ ok: response.statusCode >= 200 && response.statusCode < 300,
-          status: response.statusCode, json: async () => JSON.parse(text), text: async () => text });
-      });
-      response.on('error', reject);
-    });
-    // Abort must surface as a connection-layer error so the retry loop
-    // recognizes it; request.destroy(error) emits that exact error. The error
-    // listener goes on first: an already-aborted signal destroys before the
-    // request ever connects, and an unhandled 'error' would crash the host.
-    const aborted = () => Object.assign(new TypeError('fetch failed'), { code: 'ECONNRESET' });
-    const onAbort = () => request.destroy(aborted());
-    request.on('error', reject);
-    if (init.signal?.aborted) { request.destroy(aborted()); return; }
-    init.signal?.addEventListener('abort', onAbort, { once: true });
-    request.on('close', () => init.signal?.removeEventListener('abort', onAbort));
-    request.end(init.body);
-  });
-}
+const { httpFetch } = require('./control-transport.cjs');
 // Pushes the native `codeium.apiServerUrl` value to the backend so forwarded
 // RPCs follow the account's real upstream instead of the public SaaS default.
 // Only the URL ever crosses this channel — credentials never do. Best-effort:
@@ -69,7 +38,8 @@ async function attempt({ root, origin, port = PORT, signal, request = httpFetch 
   try { control = JSON.parse(fs.readFileSync(controlFile(root), 'utf8')); } catch { return { ok: false, reason: 'identity', detail: 'control', retriable: true }; }
   if (control.rootId !== health.rootId) return { ok: false, reason: 'identity', detail: 'root' };
   if (control.instanceId !== health.instanceId) return { ok: false, reason: 'identity', detail: 'instance', retriable: true };
-  if (control.sourceId !== health.sourceId) return { ok: false, reason: 'identity', detail: 'source', retriable: true };
+  if (!/^[a-f0-9]{64}$/.test(control.sourceId || '') || !/^[a-f0-9]{64}$/.test(health.sourceId || '') ||
+      control.sourceId !== health.sourceId) return { ok: false, reason: 'identity', detail: 'source', retriable: true };
   if (!/^[a-f0-9]{64}$/.test(control.token || '')) return { ok: false, reason: 'identity', detail: 'token', retriable: true };
   try {
     const response = await request(base + '/_runtime/upstream', {

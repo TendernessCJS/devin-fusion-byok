@@ -91,6 +91,12 @@ test('byokOrder overflows loudly past provider or model limits', () => {
     /order_rank_overflow/);
 });
 
+test('byokOrder overflows loudly when one model has 65 effort slots', () => {
+  const efforts = Array.from({ length: 65 }, (_, index) => 'e' + index);
+  assert.throws(() => buildCatalog({ providers: [provider('p', 0, [model('m', 0, { efforts })])] }, [], null),
+    /order_rank_overflow/);
+});
+
 test('duplicate orders resolve stably by array position and stay unique per dimension', () => {
   const catalog = buildCatalog({
     providers: [provider('p', 0, [model('a', 0), model('b', 0), model('c', 0)])],

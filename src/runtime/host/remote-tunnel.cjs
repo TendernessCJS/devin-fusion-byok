@@ -94,7 +94,7 @@ function createRemoteTunnelManager({ workspace, vscode, root, port = PORT, isEna
           const match = /^READY:(\d+):(direct|stdio)$/.exec(line);
           if (!match || +match[1] < 1 || +match[1] > 65535 || (entry.strict && +match[1] !== port)) { fail(line.startsWith('ERROR:') ? line.slice(6) : 'remote_tunnel_bad_ready'); return; }
           ready = true; entry.port = +match[1]; entry.mode = match[2]; clearTimeout(timeout); settled = true;
-          if (entry.mode === 'direct' && entries.get(entry.authority) === entry) entries.delete(entry.authority);
+          if (entry.mode === 'direct') close(entry);
           resolve(entry.port);
         }
         if (entry.mode !== 'stdio') return;
@@ -155,7 +155,7 @@ function installRemoteSupport({ vscode, nativeMainPath, opensshMainPath, wslMain
   const stubManager = () => ({
     ensureTunnel: () => Promise.reject(new Error('remote_exec_unavailable')),
     resolveRemoteServerUrl: () => Promise.reject(new Error('remote_exec_unavailable')),
-    ensureCurrentRemoteWindowTunnel: () => sshForward ? Promise.resolve(port) : Promise.reject(new Error('remote_exec_unavailable')),
+    ensureCurrentRemoteWindowTunnel: () => Promise.reject(new Error('remote_exec_unavailable')),
     recordResolvedAuthority() {},
     status: () => [],
     dispose() {},

@@ -31,10 +31,8 @@ function fixture() {
   const http = {
     request(...args) { requests.push({ thisArg: this, args }); return requestResult; },
   };
-  const childSetter = () => 'native-child';
   const api = {
     setPort(...args) { setters.push({ thisArg: this, args }); return setterResult; },
-    setChildLanguageServerInfo: childSetter,
   };
   const request = http.request;
   const setPort = api.setPort;
@@ -66,7 +64,7 @@ function fixture() {
       log: message => logs.push(message), ...options });
   }
   return { http, api, requests, setters, paths, logs, closed, created, requestResult, setterResult,
-    request, setPort, bridge, createBridge, beat, install, childSetter };
+    request, setPort, bridge, createBridge, beat, install };
 }
 
 test('late activation learns the running native LS from Heartbeat and preserves its call', async () => {
@@ -87,10 +85,8 @@ test('late activation learns the running native LS from Heartbeat and preserves 
   assert.equal(handle.status.originalPort, 4567);
   assert.equal(handle.status.proxyPort, 14567);
   assert.deepEqual(f.paths, [NATIVE_MAIN]);
-  assert.notEqual(f.api.setChildLanguageServerInfo, f.childSetter);
   assert.ok(f.logs.every(line => !line.includes('private-csrf')));
   await handle.dispose();
-  assert.equal(f.api.setChildLanguageServerInfo, f.childSetter);
 });
 
 test('early activation wraps setPort without changing return value, this, or extra arguments', async () => {
@@ -236,6 +232,41 @@ test('returning to active LS invalidates a different pending replacement', async
   assert.equal(handle.status.proxyPort, 14567);
   assert.deepEqual(f.closed, [15678]);
   assert.ok(!f.setters.some(call => call.args[0] === 15678));
+  await handle.dispose();
+});
+
+test('a superseded pending creation is replaced, and its late completion neither publishes nor erases the replacement', async () => {
+  const f = fixture();
+  const gates = new Map();
+  const gate = port => { f.created.push(port); if (!gates.has(port)) gates.set(port, []); const pending = deferred(); gates.get(port).push(pending); return pending.promise; };
+  const handle = await f.install({ createBridge: gate });
+  f.beat(4567);
+  await tick();
+  f.beat(5678);
+  await tick();
+  // Returning to 4567 while its superseded creation is still pending must
+  // start a distinct replacement instead of deduping against the dead one.
+  f.beat(4567);
+  await tick();
+  assert.deepEqual(f.created, [4567, 5678, 4567], 'the superseded attempt is replaced, not reused');
+  // A further heartbeat for the same port dedupes against the live replacement.
+  f.beat(4567);
+  await tick();
+  assert.deepEqual(f.created, [4567, 5678, 4567], 'the live replacement dedupes further heartbeats');
+  // The stale attempt settling first must close its bridge without publishing
+  // and without deleting the replacement from the pending map.
+  gates.get(4567)[0].resolve(f.bridge(14567));
+  await tick();
+  assert.deepEqual(f.closed, [14567], 'the superseded bridge closes unpublished');
+  assert.deepEqual(f.setters, [], 'nothing is published from a superseded completion');
+  gates.get(5678)[0].resolve(f.bridge(15678));
+  await tick();
+  assert.deepEqual(f.closed, [14567, 15678], 'the other superseded bridge closes too');
+  gates.get(4567)[1].resolve(f.bridge(24567));
+  await tick();
+  assert.equal(handle.status.originalPort, 4567);
+  assert.equal(handle.status.proxyPort, 24567, 'only the replacement bridge is published');
+  assert.deepEqual(f.setters.map(call => call.args[0]), [24567]);
   await handle.dispose();
 });
 

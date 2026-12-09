@@ -15,6 +15,7 @@ const { createSandboxLoader } = require('./helpers/sandbox.cjs');
 const { createSettingsOwner } = require('../src/activation/settings-owner.cjs');
 const { readReceipt, saveReceipt } = require('../src/lifecycle/owned-settings.cjs');
 const { compileProxyPolicy } = require('../src/network/proxy-policy.cjs');
+const { isCloudRemote } = require('../src/activation/remote-support.cjs');
 
 const filename = path.resolve(__dirname, '../src/activation/enable.cjs');
 const PORT = 39842;
@@ -82,6 +83,7 @@ function fixture(t, options = {}) {
     read: () => ({ models: [], allowedUids: new Set(), allowedMode: 'restricted', status: 'loading' }),
     observeModels: () => {}, observeAllowed: () => {}, refresh: async () => {},
     markUnsupported: () => {}, start: () => {}, stop: () => {},
+    whenAuthoritative: () => new Promise(() => {}),
   };
 
   // enable.cjs derives the managed env from runtime/port.cjs now, which loads
@@ -97,6 +99,7 @@ function fixture(t, options = {}) {
       return options.pushProxy ? options.pushProxy({ config: proxyConfig }) : { ok: true, ready: true };
     } },
     './remote-support.cjs': {
+      isCloudRemote,
       discoverRemoteMain: () => null,
       describeError: () => ({ code: 'stub' }),
       probeRemoteSupport: () => Promise.resolve(),

@@ -41,8 +41,8 @@ function parseLogLines(text, hours, now) {
 
 function aggregateLog(events) {
   const chatStatus = {}, chatModel = {};
-  let requestErrors = 0, replayFailed = 0, forwardTimeouts = 0, unparsable = 0;
-  const replayReasons = {}, toolNames = [];
+  let requestErrors = 0, replayFailed = 0, forwardTimeouts = 0, forwardFailed = 0, unparsable = 0;
+  const replayReasons = {}, toolNames = [], forwardFailedPhases = [];
   let lastCatalog = null;
   for (const e of events) {
     switch (e.event) {
@@ -64,12 +64,16 @@ function aggregateLog(events) {
         break;
       case 'tool-name-unknown': if (e.name) toolNames.push(e.name); break;
       case 'forward-timeout': forwardTimeouts++; break;
+      case 'forward-failed':
+        forwardFailed++;
+        if (typeof e.phase === 'string' && !forwardFailedPhases.includes(e.phase)) forwardFailedPhases.push(e.phase);
+        break;
     }
     if (e.unparsable) unparsable++;
   }
   const chatTotal = Object.values(chatStatus).reduce((a, b) => a + b, 0);
   return { total: events.length, chatTotal, chatStatus, chatModel, requestErrors,
-    replayFailed, replayReasons, toolNames, forwardTimeouts, lastCatalog, unparsable };
+    replayFailed, replayReasons, toolNames, forwardTimeouts, forwardFailed, forwardFailedPhases, lastCatalog, unparsable };
 }
 
 function evaluateLog(agg) {
@@ -82,6 +86,12 @@ function evaluateLog(agg) {
   }
   if (agg.toolNames.length) infos.push(`tool-name-unknown: ${[...new Set(agg.toolNames)].join(', ')}`);
   if (agg.forwardTimeouts) infos.push(`forward-timeout × ${agg.forwardTimeouts}`);
+  // forward-failed is an upstream-hop failure (egress/proxy), not a verdict on
+  // this extension — INFO only, never a warn. Phases are fixed enums.
+  if (agg.forwardFailed) {
+    const phases = agg.forwardFailedPhases.length ? `（${agg.forwardFailedPhases.slice(0, 3).join('/')}）` : '';
+    infos.push(`forward-failed × ${agg.forwardFailed}${phases}`);
+  }
   const warns = [];
   const nonOk = Object.fromEntries(Object.entries(agg.chatStatus).filter(([k]) => k !== '200'));
   if (Object.keys(nonOk).length) warns.push(`chat-complete 非 200: ${JSON.stringify(nonOk)}`);

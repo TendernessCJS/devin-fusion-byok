@@ -11,7 +11,7 @@ const REPEAT_EVIDENCE_LIMIT = 3;
 const CONTINUE_STOP_REASON = 'end_turn';
 const SESSION_STATUSES = ['idle', 'busy', 'unknown'];
 const AUTO_RESUME_STATUSES = ['waiting', 'blocked'];
-const AUTO_RESUME_REASONS = ['manual-prompt', 'session-busy', 'session-not-idle'];
+const AUTO_RESUME_REASONS = ['manual-prompt', 'session-busy', 'session-not-idle', 'session-unavailable'];
 // Goal status codes with copy (goalCmd.status.<code> in src/i18n); an
 // unknown status is shown as its code.
 const STATUS_CODES = new Set(['active', 'retrying', 'paused', 'waiting', 'blocked', 'limited', 'review', 'completed']);

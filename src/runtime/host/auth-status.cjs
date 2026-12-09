@@ -4,6 +4,7 @@ const { createRequire } = require('node:module');
 const { augmentCatalog, collectNativeModels, validateProtoCatalog } = require('../../catalog.cjs');
 const { isUpstreamUid } = require('./native-models.cjs');
 const { restoreMember } = require('./acp-hook.cjs');
+const { readAuthStatusDetailed } = require('./auth-store.cjs');
 
 const INSTANCE = Symbol.for('devin-fusion-byok.auth-status.v1');
 const USER_STATUS_RPC = '/exa.language_server_pb.LanguageServerService/GetUserStatus';
@@ -30,7 +31,8 @@ function ownMarkers(buffer) {
 // refreshed through no longer exists — so calls settle without emitting any
 // coordination events.
 function installAuthStatusInjection({ nativeMainPath, getCatalog, log = () => {},
-  isEnabled = () => true, onNativeModels } = {}) {
+  isEnabled = () => true, onNativeModels,
+  authStoreDbPath, readStore = () => readAuthStatusDetailed({ dbPath: authStoreDbPath }) } = {}) {
   if (typeof nativeMainPath !== 'string' || !nativeMainPath || typeof getCatalog !== 'function') {
     throw new TypeError('nativeMainPath and a getCatalog function are required');
   }
@@ -135,9 +137,92 @@ function installAuthStatusInjection({ nativeMainPath, getCatalog, log = () => {}
     try { return Buffer.from(input.userStatusProtoBinaryBase64, 'base64').equals(next); } catch { return false; }
   }
 
+  function usableStoreInput(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    if (typeof value.apiKey !== 'string' || !value.apiKey) return null;
+    if (typeof value.userStatusProtoBinaryBase64 !== 'string' || !value.userStatusProtoBinaryBase64) return null;
+    const allowedConfigs = value.allowedCommandModelConfigsProtoBinaryBase64;
+    if (allowedConfigs !== undefined && typeof allowedConfigs !== 'string' &&
+        (!Array.isArray(allowedConfigs) || allowedConfigs.some(item => typeof item !== 'string'))) return null;
+    return value;
+  }
+
+  // Injected readers may answer either the detailed `{ value, reason }` shape
+  // or a bare value/null (the original test contract); both are accepted and
+  // normalized here so the store detail can travel with a no-capture verdict.
+  function readStoreDetailed() {
+    let stored;
+    try { stored = readStore(); } catch { stored = null; }
+    if (stored && typeof stored === 'object' && !Array.isArray(stored) &&
+        typeof stored.reason === 'string' && Object.hasOwn(stored, 'value')) {
+      return { value: stored.value ?? null, reason: stored.reason };
+    }
+    if (stored && typeof stored === 'object' && !Array.isArray(stored)) return { value: stored, reason: 'ok' };
+    return { value: null, reason: 'unreadable' };
+  }
+
+  function replayInput() {
+    const detail = readStoreDetailed();
+    const storeInput = usableStoreInput(detail.value);
+    if (storeInput) return { input: storeInput, source: 'store' };
+    // A read that produced a value the shape gate rejected is an invalid-shape
+    // store; a read that produced nothing carries the reader's own reason
+    // (no-path/missing/locked/open-failed/invalid-json/invalid-shape/unreadable
+    // — 'ok' with no value is meaningless and degrades to 'unreadable').
+    // No memory capture replay exists anymore: there is no independent
+    // native identity API to tell whose account a persisted-read miss belongs
+    // to, so resurrecting bytes an old generation merely observed could write
+    // one account's auth over another's. A store miss stays a skip.
+    const storeReason = detail.value ? 'invalid-shape' : (detail.reason === 'ok' ? 'unreadable' : detail.reason);
+    return { reason: 'no-capture', store: storeReason };
+  }
+
+  function refreshCaptured() {
+    if (disposed || !active) return { ok: false, reason: 'inactive' };
+    const replay = replayInput();
+    if (!replay.input) {
+      const verdict = { ok: false, reason: replay.reason };
+      if (replay.store) verdict.store = replay.store;
+      return verdict;
+    }
+    const input = replay.input;
+    const catalog = snapshot();
+    const rewritten = augment(input, catalog);
+    if (!rewritten.ok) return { ok: false, reason: rewritten.code };
+    if (nextEquals(input, rewritten.next)) return { ok: false, reason: 'no-change', source: replay.source };
+    const before = Buffer.from(input.userStatusProtoBinaryBase64, 'base64');
+    const beforeOwn = ownMarkers(before);
+    const afterOwn = ownMarkers(rewritten.next);
+    // A replay must never shrink the own-marker footprint: an incomplete
+    // catalog would otherwise overwrite a richer store and strand the picker.
+    // Legitimate shrinks while the extension was disabled are refused here too;
+    // they belong to the ordinary setAuthStatus rewrite path, not replay.
+    if (afterOwn < beforeOwn) return { ok: false, reason: 'degraded' };
+    // Success is counted and logged only once the write actually settles: the
+    // native method may answer asynchronously, and a success logged before
+    // settlement would report a replay the store never received.
+    const written = () => {
+      rewrites++;
+      try {
+        const fields = { before: before.length, after: rewritten.next.length,
+          beforeOwn, afterOwn, source: replay.source };
+        log('auth-status-refresh', fields);
+      } catch {}
+      return { ok: true };
+    };
+    const failed = () => ({ ok: false, reason: 'write-failed' });
+    try {
+      const result = Reflect.apply(original, api, [{ ...input, userStatusProtoBinaryBase64: rewritten.next.toString('base64') }]);
+      return result && typeof result.then === 'function' ? Promise.resolve(result).then(written, failed) : written();
+    } catch { return failed(); }
+  }
+
   const handle = {
     get status() {
       return Object.freeze({ state: disposed ? 'disposed' : active ? 'observing' : 'passthrough', calls, rewrites });
+    },
+    refresh() {
+      try { return refreshCaptured(); } catch { return { ok: false, reason: 'write-failed' }; }
     },
     // The wrapper is shadowed when another extension overwrote ours after
     // installation; callers treat that like the hook being unavailable.

@@ -30,10 +30,7 @@ description: "改用量记录/归属/时间筛选、面板 webview 样式（含�
   指标仪表盘统一用 `.tiles`，不要再用「gap + 容器背景色」自绘细线网格——格子数不是列数整数倍时末行会露出容器背景色块（实测上下文面板 5 列下 6 格/11 格各露出 4 个空槽）。
 - 引用顺序：base 必须**先**、视图专有 CSS **后**，视图才能覆盖 base（例如 `.update-notes { font: inherit }` 覆盖 base 的 `pre` 等宽字体）。
   代码块用 `.code-block`，不要靠叠 `.update-notes`/`.mono` 去凑样式。
-- webview 的 busy 锁定：控件「原 disabled 值」必须存在 JS 侧容器（Map/数组）里、每个节点只在首次锁定时记录一次，`render()` 里只重新施加锁定、**禁止**把原值存到
-  DOM（`dataset`）并在 render 里重新记录——宿主对每次操作先发 `{type:'state'}` 再发 `{type:'result'}`，busy 期间必有 render，存 DOM
-  的原值会被覆盖成 `true`，静态控件（顶栏重载/重启、刷新缓存等不随 render 重建的节点）就此永久禁用。正确写法参照 `openDialog` 里
-  `const locked = [...].map(node => [node, node.disabled])`。
+- webview 的 busy 锁定：控件「原 disabled 值」必须存在 JS 侧 Map，首次锁定记录；busy 中 render 先把已记录值同步回仍在锁定的节点，让静态控件与 render 重算的控件都呈现面板当前意图，随后 `lockControls(true)` 才重记并施加锁定。**禁止**把原值存到 DOM（`dataset`），也禁止把锁产生的 `true` 当原值——宿主对每次操作先发 state 再发 result，busy 期间必有 render，静态控件（顶栏重载/重启、刷新缓存等不重建节点）会因此永久禁用；`unlockControls` 只按 Map 恢复并清空。
 - **面板 state 必须「去重稳定」，且 render 必须保住焦点与滚动**。`controller.cjs` 的 `postState` 用 `JSON.stringify(state)` 与上一次比较去重，
   所以**任何每次都会变的字段写进 state 就等于关掉去重**：`checkCliCaches`（现名 `inspectCliCaches`，见 `src/runtime/host/cli-cache.cjs`）曾在每次自动检查时重盖 `{ at: new Date().toISOString() }`，而
   `refreshNativeModels` **每 3 秒**跑一次（`setInterval`，并顺带 `management.publish()`），于是面板每 3 秒收到一条「新」state →

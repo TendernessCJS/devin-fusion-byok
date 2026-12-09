@@ -68,6 +68,18 @@ test('parallel tool calls emit one ordered tool chunk with verbatim arguments', 
   assert.equal(num(frames[1], 5), 10);
 });
 
+test('an output-index delta rejoins a tool call first seen only by item id', async () => {
+  const { emit } = collector();
+  const stream = createStreamProcessor({ id, uid, chat: false, emit });
+  await stream.event({ type: 'response.output_item.added', data: {
+    item: { type: 'function_call', id: 'fc0', call_id: 'call-0', name: 'lookup' } } });
+  await stream.event({ type: 'response.function_call_arguments.delta', data: {
+    output_index: 0, item_id: 'fc0', delta: '{"q":"x"}' } });
+  await stream.event({ type: 'response.completed', data: { response: { status: 'completed', output: [] } } });
+  const done = await stream.finish();
+  assert.deepEqual(done, { toolNames: ['lookup'], toolIds: ['call-0'] });
+});
+
 test('signature and redacted-thinking markers do not count as output', async () => {
   const { emit, frames } = collector();
   const stream = createStreamProcessor({ id, uid, chat: true, emit });
