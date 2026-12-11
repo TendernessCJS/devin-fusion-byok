@@ -52,7 +52,7 @@ description: "清理配置键、审「这段代码还活着吗」或疑惑旧字
 结论是结构性的，遇到同样现象不要重新立项：
 
 - **tps 口径不改**：`tracker.finish()` 的 `tps` 要求 `!hasTools`；agentic 回合几乎都带工具，`decodeMs`（首字→终止）又含工具参数生成时间，算出的「正文 TPS」必然偏低且不可比（实机 4803/5102 为 null 即此）。面板已写明口径（`正文 TPS（不含工具）`、`含工具回合不计算`），另以 `throughputTps`（含等待）覆盖另一视角。
-- **目录桥已保留传输层 gzip**；前后测量和排障见 `runtime-forensics.md`。
+- **backend 转发已保留传输层 gzip**；前后测量和排障见 `runtime-forensics.md`。
 - **生命周期计数不做周期性面板扫描**：查旧进程写入的 `runtime.log`；`close-timeout` 判读见 `runtime-forensics.md`。
 - **`response.reasoning.delta` 保留**：非死分支，`inference.cjs` 与 `tracker.cjs` 仍处理它（上游同名实现也有；早期引用的 `.refs/devin-fusion-byok` 副本已不在本机 `.refs/` 里），属防御性透传；只有 `retried` 是真死代码（已删）。
 - **历史 NO_PROXY 结论已被替代（2026-10-22，`293fefe`）**：2026-10-19「未配置 `http.proxy`」的取证仍有效，但不能当现行「不注入」禁令。现在 `enable()` 检测到代理配置时经 receipt 管理 `NO_PROXY=127.0.0.1,localhost,::1`；无代理的后续 enable 会还原仍匹配受管值的旧值。它不证明代理变量被下传，也不是 `http.proxy` 变更后的即时协调（已有连接时 enable 会跳过）；固定值不合并用户既有豁免，合并与动态协调属后续改进，勿写成现有保证。
@@ -64,7 +64,6 @@ description: "清理配置键、审「这段代码还活着吗」或疑惑旧字
 - **外部模型注册已死，别评估「注册进官方目录」**：`CreateExternalModels`/`UpdateExternalModels`/`DeleteExternalModels`/`GetExternalModels*` 在 shipped 客户端零调用点（`extension.js` 里 `total == 服务表定义数`，devin CLI 二进制 0 次），LS 内含弃用串 `external models feature has been deprecated and is no longer supported`。AI Gateway 方向相反（企业接 Cognition 托管模型），不能替代目录注入。
 - **BYOK 覆盖边界**：`GetDevstralStream`（自动补全/apply 路径）与 `GetAccountManagedPlugins` 不在覆盖范围；`GetCascadeModelConfigs` 及 `*ForSite` 变体在本机运行时从未触发（catalog 事件只有 GetUserStatus/GetCliTeamSettings/GetCliModelConfigs 三种），LS 有 route 串才加了防御性形状；`GetCommandModelConfigs` 同样从未触发，2026-11-25 已从观测面与 bridge 的 `CATALOG` 正则里删除（现为逐字节透传）。同日产物核对（2026-11-25，Devin 3.14.30833）：写缓存的 devin CLI 二进制里 `GetCommandModelConfigs`/`GetCascadeModelConfigs` 各 **0** 次、`GetCliModelConfigs` 20 次；LS 里分别是 368/92/86；`sessions.desktop.main.js` 28 处（protobuf-es 生成的 client stub，不等于调用点）。因此删掉的是**我们的观测面**，不是「该路由不存在」——别据此去动 `src/activation/native-contract.cjs` 的标记表。
 - **`ModelInfo.f18 inference_server_url` 在 JS 层零消费者**：四个已安装 bundle 做「定义 vs 读取」分离扫描（`inferenceServerUrl`/`inference_server_url`），命中 1+1 / 1+1 / 4+4 / 3+3 全是 protobuf-es 生成字段初始化与描述符，读取点 0；LS 原生是否消费未证（需 Ghidra+JDK；REA 语义图在本机对 `extension.js` 解析期即超时/堆耗尽，8 组预算无一成功，见 `acp-protocol-fields-forensics.md`）。因此**不要当推理路由杠杆**，也别再设计 stub 实验；升级后重查的判据是读取点计数而非字符串出现次数。同主题 `codeium.inferenceApiServerUrl` 已定案不接，见 `upstream-routing.md`「原生设置的两个键」。
-- **服务注册表枚举已盘点（2026-10-27 重跑，别再造表）**：目录形方法（`Model/Models/ModelConfig/Catalog`）在 `extension.js` 553 法中占 19、`sessions.desktop.main.js` 450 法中占 19（两集合相同）、`workbench.desktop.main.js` 155 法中占 4。桥拦截其中 6 个（三个目录 RPC 及 `ForSite` 变体），`AssignModel` 走指派面，`GetModelStatuses` 预登记为 `KNOWN_UNCHANGED`；未建模的 11 个是：`AssignArenaModel`（arena 指派，客户端零调用点，`arenaMode` 31 处但真实指派走 `AssignModel`）、外部模型注册 6 个、AI Gateway 2 个（`GetAiGatewayModelPrices`/`GetModelProviders`，反方向）、`GetStreamingModelAPITextCompletion`/`RecordChatModelNodeRun`（与目录无关）。两条属设计而非遗漏：`*ForSite` 三个由桥 `CATALOG` 正则覆盖、不算未知；上述 11 个**刻意不登记**——真被调用会进 `catalog-unknown.json`，那正是「新面启用」的信号，不要为「收据干净」加白名单。
 - **strings 层不可解两项**：`max_turn_requests` 数值上限、CLI 实际读哪份缓存身份——都需结构分析（Ghidra + JDK，本机未装）。兜底：「按枚举处理 + 请求数纪律」与「面板双身份自有计数」。
 - **方法论**：可疑字符串按「读者 / schema 注册 / 真实赋值」三步定性，不要直接推成能力位。
 
@@ -88,3 +87,9 @@ description: "清理配置键、审「这段代码还活着吗」或疑惑旧字
 
 - **child-LS 桥接分支**：3.16.11 全 app `setChildLanguageServerInfo`/`ChildLanguageServer`/`worktreeLsGroupInfo` 均 0 命中，API 只剩 `setPort`/`setCsrfToken`/`version`；若上游恢复，从 git 历史恢复桥接并补回归。
 - **desktop `devin.refreshUserStatus` informational**：命令自 3.12.17 删除且插件零调用，标记永久缺席、零决策价值；lifecycle 零调用断言保留。
+
+## 2026-12-11 退役登记：Devin 3.17.16 移除 legacy Language Server 面
+
+- **退役对象**：`src/runtime/bridge.cjs` 的 HTTP 目录桥壳（`createLsBridge`）、`src/runtime/host/ls-injection.cjs`、`src/runtime/host/observations.cjs`、未知目录收据（`catalog-rpc-unknown`/`catalog-unknown.json` 检查）、面板健康检查的 bridge 项、契约探针的 ls 产物与服务命名空间标记、exthost 的 `windsurfLanguageServer`/`setPort` 标记。`forward`/`collect` 未改语义，迁至 `src/runtime/forward.cjs` 继续服务 backend 转发。
+- **移除依据**：Devin 3.17.16 已删除 LS 二进制与 `windsurfLanguageServer`/`setPort`；`GetUserJwt`/`GetWebSearchResults` 在 acp bundle 命中（探针已移入 acp REQUIRED）。
+- **真机证据**：过渡态在 3.17.16 上 `ls-injection-unsupported` 后激活继续，auth-status afterOwn 0→1170、ACP ownModels 510、native-push 1187、chat 全 200。最终删除必须保持该功能等价，不得复活桥或注入模块。

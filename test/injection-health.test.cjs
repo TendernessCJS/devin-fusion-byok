@@ -5,7 +5,6 @@ const { checkInjectionHealth } = require('../src/runtime/host/injection-health.c
 
 const healthy = {
   backendStatus: 'running',
-  bridgeState: 'ready',
   envValue: 'http://127.0.0.1:39842',
   expectedEnv: 'http://127.0.0.1:39842',
   cliCache: { checked: 3, refreshed: [], skipped: [], errors: [],
@@ -21,7 +20,7 @@ const stateOf = (result, id) => result.items.find(item => item.id === id)?.state
 test('every signal ok yields an all-ok verdict with the fixed item order', () => {
   const result = checkInjectionHealth(healthy);
   assert.equal(result.ok, true);
-  assert.deepEqual(ids(result), ['backend', 'bridge', 'env', 'cache', 'acp']);
+  assert.deepEqual(ids(result), ['backend', 'env', 'cache', 'acp']);
   assert.ok(result.items.every(item => item.state === 'ok'));
   assert.ok(result.items.every(item => typeof item.label === 'string' && typeof item.hint === 'string'));
 });
@@ -38,7 +37,6 @@ test('a healthy checked cache uses the ok hint key', () => {
 test('each signal independently reports bad', () => {
   assert.equal(stateOf(checkInjectionHealth({ ...healthy, backendStatus: 'stopped' }), 'backend'), 'bad');
   assert.equal(stateOf(checkInjectionHealth({ ...healthy, backendStatus: 'backend_unreachable' }), 'backend'), 'bad');
-  assert.equal(stateOf(checkInjectionHealth({ ...healthy, bridgeState: 'error' }), 'bridge'), 'bad');
   assert.equal(stateOf(checkInjectionHealth({ ...healthy, envValue: 'http://127.0.0.1:1' }), 'env'), 'bad');
   assert.equal(stateOf(checkInjectionHealth({ ...healthy, envValue: null }), 'env'), 'bad');
   assert.equal(stateOf(checkInjectionHealth({ ...healthy, cliCache: { errors: [{ name: 'x.bin', code: 'EACCES' }],
@@ -49,7 +47,7 @@ test('each signal independently reports bad', () => {
   assert.equal(stateOf(checkInjectionHealth({ ...healthy, acpOwnModels: 0 }), 'acp'), 'bad',
     'a session was observed but none of our models appear in it');
   for (const bad of [checkInjectionHealth({ ...healthy, backendStatus: 'stopped' }),
-    checkInjectionHealth({ ...healthy, bridgeState: 'error' }), checkInjectionHealth({ ...healthy, envValue: null })]) {
+    checkInjectionHealth({ ...healthy, envValue: null })]) {
     assert.equal(bad.ok, false, 'a bad item fails the overall verdict');
   }
 });
@@ -104,14 +102,12 @@ test('an observed session with own models is ok and has no action', () => {
 
 test('unknown states keep the overall verdict ok', () => {
   const pending = checkInjectionHealth({
-    backendStatus: 'starting', bridgeState: 'connecting', envValue: healthy.envValue,
+    backendStatus: 'starting', envValue: healthy.envValue,
     expectedEnv: healthy.expectedEnv, cliCache: null, acpObserved: 0,
   });
-  assert.deepEqual(pending.items.map(item => item.state), ['unknown', 'unknown', 'ok', 'unknown', 'unknown']);
+  assert.deepEqual(pending.items.map(item => item.state), ['unknown', 'ok', 'unknown', 'unknown']);
   assert.equal(pending.ok, true);
   assert.equal(stateOf(checkInjectionHealth({ ...healthy, backendStatus: undefined }), 'backend'), 'unknown');
-  assert.equal(stateOf(checkInjectionHealth({ ...healthy, bridgeState: 'waiting' }), 'bridge'), 'unknown');
-  assert.equal(stateOf(checkInjectionHealth({ ...healthy, bridgeState: undefined }), 'bridge'), 'unknown');
   for (const cliCache of [undefined, { checked: 2, refreshed: [], skipped: [], errors: [] },
     { checked: 0, refreshed: [], skipped: [], errors: [], coverage: { dirState: 'missing', supported: 0, legacy: [], unsupported: [] } },
     { checked: 0, refreshed: [], skipped: [], errors: [], coverage: { dirState: 'unreadable', supported: 0, legacy: [], unsupported: [] } }]) {
@@ -123,11 +119,34 @@ test('unknown states keep the overall verdict ok', () => {
     'cache'), 'ok', 'historical leftover files are informational only');
 });
 
+test('attached and unsupported desktop catalog surfaces are observational unknowns', () => {
+  for (const authStatus of ['attached', 'unsupported', 'pending']) {
+    const result = checkInjectionHealth({ ...healthy, authStatus, t: key => key });
+    const item = result.items.find(entry => entry.id === 'authStatus');
+    assert.equal(item.state, 'unknown');
+    assert.equal(item.hint, 'health.authStatus.' + authStatus);
+    assert.equal(result.ok, true, authStatus + ' is not proof of failure or disk publication');
+    assert.deepEqual(ids(result), ['backend', 'env', 'cache', 'acp', 'authStatus']);
+  }
+});
+
+test('shadowed or unavailable desktop catalog surfaces fail the overall health verdict', () => {
+  for (const authStatus of ['shadowed', 'unavailable']) {
+    const result = checkInjectionHealth({ ...healthy, authStatus, t: key => key });
+    assert.equal(stateOf(result, 'authStatus'), 'bad');
+    assert.equal(result.items.find(entry => entry.id === 'authStatus').hint, 'health.authStatus.' + authStatus);
+    assert.equal(result.ok, false);
+  }
+});
+
 test('a disabled plugin reports every signal unknown and still ok', () => {
-  const result = checkInjectionHealth({ ...healthy, enabled: false, backendStatus: 'stopped', bridgeState: 'error', envValue: null });
+  const result = checkInjectionHealth({ ...healthy, enabled: false, backendStatus: 'stopped', envValue: null });
   assert.equal(result.ok, true);
-  assert.deepEqual(ids(result), ['backend', 'bridge', 'env', 'cache', 'acp']);
+  assert.deepEqual(ids(result), ['backend', 'env', 'cache', 'acp']);
   assert.ok(result.items.every(item => item.state === 'unknown'));
+  const withCatalog = checkInjectionHealth({ ...healthy, enabled: false, backendStatus: 'stopped', envValue: null, authStatus: 'attached' });
+  assert.deepEqual(ids(withCatalog), ['backend', 'env', 'cache', 'acp', 'authStatus']);
+  assert.ok(withCatalog.items.every(item => item.state === 'unknown'));
 });
 
 test('the result carries no timestamp or otherwise unstable field', () => {
@@ -139,18 +158,6 @@ test('the result carries no timestamp or otherwise unstable field', () => {
   }
   assert.equal(JSON.stringify(checkInjectionHealth(healthy)), JSON.stringify(result),
     'identical inputs produce byte-identical output');
-});
-
-test('a shadowed http hook marks the bridge bad even while the state is ready', () => {
-  const result = checkInjectionHealth({ ...healthy, bridgeHook: 'shadowed' });
-  assert.equal(stateOf(result, 'bridge'), 'bad');
-  assert.equal(result.ok, false);
-});
-
-test('an installed http hook keeps an all-ok verdict', () => {
-  const result = checkInjectionHealth({ ...healthy, bridgeHook: 'installed' });
-  assert.equal(stateOf(result, 'bridge'), 'ok');
-  assert.equal(result.ok, true);
 });
 
 test('an attached observation with zero expected own models reads ok rather than bad', () => {

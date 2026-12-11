@@ -248,7 +248,7 @@ for (const format of [proto, json]) test(`${format.json ? 'JSON' : 'protobuf'} c
 
 test('collectNativeModels reads the bare UserStatus shape exactly like the envelope', () => {
   // The auth hook receives the bare UserStatus message (model list at field 33
-  // of the payload itself); the bridge sees the f1→f33 envelope. Both must
+  // of the payload itself); forward sees the f1→f33 envelope. Both must
   // yield the same observations, and ambiguous payloads must yield none.
   const entries = cat(
     m(1, cat(s(1, 'Official SWE'), s(22, 'swe-2-max'), m(23, cat(s(20, 'swe-1p6'))))),

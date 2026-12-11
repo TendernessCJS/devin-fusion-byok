@@ -9,6 +9,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const http = require('node:http');
+const { PROBE_VERSION } = require('../src/activation/native-contract.cjs');
 
 const DEFAULT_EXT = '/Applications/Devin.app/Contents/Resources/app/extensions/windsurf';
 const DEFAULT_STORAGE = path.join(os.homedir(), 'Library/Application Support/Devin/User/globalStorage/local.devin-fusion-byok');
@@ -19,7 +20,7 @@ const TEST_FILES = ['test/installed-acp.test.cjs', 'test/goal-idle-regression.te
   'test/catalog-augment.test.cjs', 'test/native-models-sync.test.cjs'];
 const LOG_FIELDS = new Set(['event', 'time', 'model', 'status', 'rpc', 'models', 'matrix',
   'beforeOwn', 'afterOwn', 'mismatch', 'unparsable', 'oversize', 'reasons', 'name',
-  'declaredCount', 'phase']);
+  'declaredCount', 'phase', 'instanceId']);
 
 // ---------- pure functions (unit-testable) ----------
 
@@ -30,6 +31,7 @@ function parseLogLines(text, hours, now) {
     if (!line.trim()) continue;
     let record;
     try { record = JSON.parse(line); } catch { continue; }
+    if (!record || typeof record.time !== 'string') continue;
     const at = Date.parse(record.time);
     if (!Number.isFinite(at) || at < cutoff || at > now) continue;
     const projected = {};
@@ -41,7 +43,7 @@ function parseLogLines(text, hours, now) {
 
 function aggregateLog(events) {
   const chatStatus = {}, chatModel = {};
-  let requestErrors = 0, replayFailed = 0, forwardTimeouts = 0, forwardFailed = 0, unparsable = 0;
+  let requestErrors = 0, chatErrors = 0, replayFailed = 0, forwardTimeouts = 0, forwardFailed = 0, unparsable = 0;
   const replayReasons = {}, toolNames = [], forwardFailedPhases = [];
   let lastCatalog = null;
   for (const e of events) {
@@ -51,6 +53,7 @@ function aggregateLog(events) {
         if (e.model) chatModel[e.model] = (chatModel[e.model] || 0) + 1;
         break;
       case 'request-error': requestErrors++; break;
+      case 'chat-error': chatErrors++; break;
       case 'catalog': lastCatalog = e; break;
       case 'state-envelope-replay-failed':
         replayFailed++;
@@ -72,7 +75,7 @@ function aggregateLog(events) {
     if (e.unparsable) unparsable++;
   }
   const chatTotal = Object.values(chatStatus).reduce((a, b) => a + b, 0);
-  return { total: events.length, chatTotal, chatStatus, chatModel, requestErrors,
+  return { total: events.length, chatTotal, chatStatus, chatModel, requestErrors, chatErrors,
     replayFailed, replayReasons, toolNames, forwardTimeouts, forwardFailed, forwardFailedPhases, lastCatalog, unparsable };
 }
 
@@ -101,6 +104,24 @@ function evaluateLog(agg) {
   return { infos, warns };
 }
 
+function evaluateLiveTraffic(events, runtimeVerdict, { requireLive, since } = {}) {
+  const { instanceId, startedAt } = runtimeVerdict?.data || {};
+  const start = Date.parse(startedAt);
+  const verified = runtimeVerdict?.level === 'PASS' && instanceId && Number.isFinite(start);
+  const active = verified ? events.filter(event =>
+    event.instanceId === instanceId && Date.parse(event.time) >= Math.max(start, since ?? start)) : [];
+  const result = { observed: active.length, completed: 0, failed: 0 };
+  for (const event of active) {
+    if (event.event === 'chat-complete' && event.status === 200) result.completed++;
+    else if (event.event === 'chat-complete' || event.event === 'chat-error' || event.event === 'request-error') result.failed++;
+  }
+  if (result.failed) return { level: requireLive ? 'FAIL' : 'WARN', message: '当前 backend 观察窗存在推理或请求失败', data: result };
+  if (requireLive === 'fusion') return { level: 'FAIL', message: '缺少同一观察窗内的 Fusion Lead 与 Sidekick 执行关联证据', data: result };
+  if (!result.completed) return { level: requireLive ? 'FAIL' : 'INFO',
+    message: verified ? '当前 backend 观察窗未证实 BYOK 完成' : '无法核验当前 backend 观察窗', data: result };
+  return { level: requireLive ? 'PASS' : 'INFO', message: '当前 backend 观察窗已证实 BYOK 完成（不证明 Fusion 角色或模型切换）', data: result };
+}
+
 function evaluateContractCache(cache, appVersion) {
   const checks = [];
   if (cache === null) {
@@ -113,6 +134,10 @@ function evaluateContractCache(cache, appVersion) {
   }
   if (cache.appVersion !== appVersion) {
     checks.push({ level: 'FAIL', message: `stale:契约缓存在 ${cache.appVersion},本体已 ${appVersion};重载 Devin 后复验` });
+    return checks;
+  }
+  if (cache.probe !== PROBE_VERSION) {
+    checks.push({ level: 'FAIL', message: `stale:契约缓存探针版本与当前 probe ${PROBE_VERSION} 不一致;重载 Devin 后复验` });
     return checks;
   }
   if (cache.status !== 'ok') {
@@ -250,7 +275,7 @@ function evaluateRuntimeHealth(health, expected) {
 // ---------- main ----------
 
 function usage() {
-  console.error('usage: node scripts/verify-install.cjs [--hours=24] [--json] [--with-tests] [--storage=<abs>] [--extension-path=<abs>]');
+  console.error('usage: node scripts/verify-install.cjs [--hours=24] [--json] [--with-tests] [--storage=<abs>] [--extension-path=<abs>] [--require-live=byok|fusion] [--since=<ISO timestamp>]');
   process.exit(2);
 }
 
@@ -265,12 +290,15 @@ if (require.main === module) {
 async function main() {
   const args = process.argv.slice(2);
   let hours = 24, json = false, withTests = false, storage = DEFAULT_STORAGE, extensionPath = DEFAULT_EXT;
+  let requireLive, since;
   for (const arg of args) {
     if (arg === '--json') json = true;
     else if (arg === '--with-tests') withTests = true;
     else if (arg.startsWith('--hours=')) { hours = Number(arg.slice(8)); if (!(hours > 0)) usage(); }
     else if (arg.startsWith('--storage=')) storage = arg.slice(10);
     else if (arg.startsWith('--extension-path=')) extensionPath = arg.slice(17);
+    else if (arg.startsWith('--require-live=')) { requireLive = arg.slice(15); if (!['byok', 'fusion'].includes(requireLive)) usage(); }
+    else if (arg.startsWith('--since=')) { const value = arg.slice(8); since = Date.parse(value); if (!ISO_STAMP.test(value) || !Number.isFinite(since)) usage(); }
     else usage();
   }
   if (!fs.existsSync(extensionPath)) usage();
@@ -293,12 +321,10 @@ async function main() {
     else push('contract', 'FAIL', `静态契约 unavailable`, { code: report.code });
   }
 
-  // B. runtime contract cache + catalog-unknown receipt
+  // B. runtime contract cache
   let cache = null;
   try { cache = JSON.parse(fs.readFileSync(path.join(storage, 'native-contract.json'), 'utf8')); } catch {}
   for (const c of evaluateContractCache(cache, version)) push('contract-cache', c.level, c.message, c.data);
-  push('catalog-unknown', fs.existsSync(path.join(storage, 'catalog-unknown.json')) ? 'FAIL' : 'PASS',
-    fs.existsSync(path.join(storage, 'catalog-unknown.json')) ? '出现白名单外的原生目录 RPC' : '无未知目录 RPC');
 
   // C. installed extension identity
   const repoPkg = JSON.parse(fs.readFileSync(path.join(REPO, 'package.json'), 'utf8'));
@@ -324,6 +350,7 @@ async function main() {
   // C2. live backend health: read-only /health probe, source compared against
   // the installed copy's identity module (never the repo's — the tree diff in
   // section C already owns repo-vs-installed).
+  let runtimeVerdict;
   {
     const { PORT } = require('../src/runtime/port.cjs');
     let expectedSourceId = null;
@@ -333,25 +360,29 @@ async function main() {
     } catch {}
     const health = await fetchLiveHealth(PORT);
     const { rootIdentity } = require('../src/runtime/contract.cjs');
-    const verdictLine = evaluateRuntimeHealth(health, { service: 'devin-fusion-byok', rootId: rootIdentity(storage).rootId, sourceId: expectedSourceId });
-    push('live-backend', verdictLine.level, verdictLine.message, verdictLine.data);
+    runtimeVerdict = evaluateRuntimeHealth(health, { service: 'devin-fusion-byok', rootId: rootIdentity(storage).rootId, sourceId: expectedSourceId });
+    push('live-backend', runtimeVerdict.level, runtimeVerdict.message, runtimeVerdict.data);
   }
 
   // D. runtime log aggregation
   let agg = null;
+  let events = [];
   const logPath = path.join(storage, 'runtime.log');
   if (!fs.existsSync(logPath)) push('log', 'FAIL', '窗口内无运行记录(runtime.log 不存在)');
   else {
-    agg = aggregateLog(parseLogLines(fs.readFileSync(logPath, 'utf8'), hours, now));
+    events = parseLogLines(fs.readFileSync(logPath, 'utf8'), hours, now);
+    agg = aggregateLog(events);
     if (!agg.total) push('log', 'FAIL', `窗口内(${hours}h)无运行记录`);
     else {
-      push('log', 'PASS', `窗口内 ${agg.total} 条事件;chat-complete ${agg.chatTotal} 条(状态 ${JSON.stringify(agg.chatStatus)});request-error ${agg.requestErrors}`);
+      push('log', 'PASS', `历史窗口内 ${agg.total} 条事件;chat-complete ${agg.chatTotal} 条(状态 ${JSON.stringify(agg.chatStatus)});chat-error ${agg.chatErrors};request-error ${agg.requestErrors}`);
       const { infos, warns } = evaluateLog(agg);
       for (const m of warns) push('log', 'WARN', m);
       for (const m of infos) push('log', 'INFO', m);
       if (agg.lastCatalog) push('log', 'INFO', `最近 catalog: ${agg.lastCatalog.rpc} models=${agg.lastCatalog.models} matrix=${agg.lastCatalog.matrix} own ${agg.lastCatalog.beforeOwn}→${agg.lastCatalog.afterOwn}`);
     }
   }
+  const liveTraffic = evaluateLiveTraffic(events, runtimeVerdict, { requireLive, since });
+  push('live-traffic', liveTraffic.level, liveTraffic.message, liveTraffic.data);
 
   // E. optional narrow tests
   let tests = null;
@@ -375,10 +406,10 @@ async function main() {
       console.log(`${c.level.padEnd(4)} [${c.id}] ${c.message}${c.data ? ' ' + JSON.stringify(c.data).slice(0, 400) : ''}`);
     }
     console.log(`verdict: ${verdict}`);
-    if (verdict === 'fail') console.log('建议:先重载 Devin 再复验;若「已安装代码不一致」请重新打包安装;漂移请核对 docs/devin-3.12.28-review.md。');
+    if (verdict === 'fail') console.log('建议:先重载 Devin 再复验;若「已安装代码不一致」请重新打包安装;漂移请核对 docs/native-compat-verification.md。');
     else if (verdict === 'warn') console.log('建议:窗口内有警告项,非阻断;详情见上方 WARN 行。');
   }
   process.exit(exitCode);
 }
 
-module.exports = { parseLogLines, aggregateLog, evaluateLog, evaluateContractCache, compareTrees, verdictOf, evaluateRuntimeHealth, fetchLiveHealth };
+module.exports = { parseLogLines, aggregateLog, evaluateLog, evaluateLiveTraffic, evaluateContractCache, compareTrees, verdictOf, evaluateRuntimeHealth, fetchLiveHealth };

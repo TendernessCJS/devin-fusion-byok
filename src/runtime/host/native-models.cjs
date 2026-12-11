@@ -26,7 +26,7 @@ async function readOnce({ root, port, signal, request }) {
   const health = await read(base + '/health');
   const expected = rootIdentity(root);
   if (health.service !== expected.service || health.rootId !== expected.rootId || !health.instanceId) throw new Error('native_catalog_identity');
-  if (health.nativeModelsProtocol !== 1) return { status: 'unsupported', models: [] };
+  if (health.nativeModelsProtocol !== 1) return { status: 'unsupported', models: [], instanceId: health.instanceId };
   const control = JSON.parse(fs.readFileSync(controlFile(root), 'utf8'));
   if (control.rootId !== health.rootId || control.instanceId !== health.instanceId || control.sourceId !== health.sourceId || !/^[a-f0-9]{64}$/.test(control.token || '')) throw new Error('native_catalog_identity');
   const data = await read(base + '/_runtime/native-models', { authorization: 'Bearer ' + control.token });
@@ -76,8 +76,8 @@ async function readOnce({ root, port, signal, request }) {
     return normalizeNativeEntry(next);
   });
   const allowedUids = normalizeAllowedUids(data.allowedUids);
-  const allowedMode = data.allowedMode === 'unrestricted' ? 'unrestricted' : 'restricted';
-  return { status: models.length ? 'ready' : 'empty', models, allowedUids, allowedMode };
+  const allowedMode = data.allowedMode === 'unrestricted' && Array.isArray(data.allowedUids) && data.allowedUids.length === 0 ? 'unrestricted' : data.allowedMode === 'restricted' && allowedUids.length > 0 ? 'restricted' : 'unknown';
+  return { status: models.length ? 'ready' : 'empty', models, allowedUids, allowedMode, instanceId: health.instanceId };
 }
 async function readNativeModels({ root, port = PORT, signal, request = fetch }) {
   return withConnectionRetry(() => readOnce({ root, port, signal, request }), { signal });
@@ -91,7 +91,7 @@ async function readNativeModels({ root, port = PORT, signal, request = fetch }) 
 // loses every native Sidekick pairing until the host rewrites the cache.
 // Best-effort by design: the caller treats any failure as "not pushed" and keeps
 // relying on its own view, which is already the richer one.
-async function pushNativeModels({ root, models, allowedUids, allowedMode, revision, port = PORT, signal, request = fetch }) {
+async function pushNativeModels({ root, models, revision, expectedInstance, port = PORT, signal, request = fetch }) {
   if (!Array.isArray(models) || !models.length) return { pushed: 0, reason: 'empty' };
   const timeout = signal ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000);
   const base = 'http://127.0.0.1:' + port;
@@ -103,8 +103,9 @@ async function pushNativeModels({ root, models, allowedUids, allowedMode, revisi
   } catch { return { pushed: 0, reason: 'unavailable' }; }
   const expected = rootIdentity(root);
   if (health.service !== expected.service || health.rootId !== expected.rootId || !health.instanceId) return { pushed: 0, reason: 'identity' };
-  // An older backend has no ingest endpoint; skipping is the correct outcome.
-  if (health.nativeModelsIngest !== 1) return { pushed: 0, reason: 'unsupported' };
+  if (expectedInstance && health.instanceId !== expectedInstance) return { pushed: 0, reason: 'identity' };
+  // An older backend has no v2 models-only ingest endpoint; skipping is the correct outcome.
+  if (health.nativeModelsIngest !== 2) return { pushed: 0, reason: 'unsupported' };
   let control;
   try { control = JSON.parse(fs.readFileSync(controlFile(root), 'utf8')); } catch { return { pushed: 0, reason: 'identity' }; }
   if (control.rootId !== health.rootId || control.instanceId !== health.instanceId || control.sourceId !== health.sourceId ||
@@ -125,10 +126,7 @@ async function pushNativeModels({ root, models, allowedUids, allowedMode, revisi
     const response = await request(base + '/_runtime/native-models', {
       method: 'POST', signal: timeout, redirect: 'error',
       headers: { authorization: 'Bearer ' + control.token, 'content-type': 'application/json' },
-      body: JSON.stringify({ models: payload,
-        allowedMode: allowedMode === 'unrestricted' ? 'unrestricted' : 'restricted',
-        ...(Number.isSafeInteger(revision) && revision >= 0 ? { revision } : {}),
-        ...(Array.isArray(allowedUids) && allowedUids.length ? { allowedUids: allowedUids.filter(uid => isUpstreamUid(uid)) } : {}) }),
+      body: JSON.stringify({ models: payload, ...(Number.isSafeInteger(revision) && revision >= 0 ? { revision } : {}) }),
     });
     if (!response.ok) return { pushed: 0, reason: 'rejected' };
     const result = await response.json();

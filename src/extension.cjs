@@ -17,6 +17,7 @@ const { installCommands } = require('./activation/commands.cjs');
 const { createPanelHost } = require('./activation/panel-install.cjs');
 const { publishHostBuild } = require('./activation/host-identity.cjs');
 const { createI18n } = require('./i18n/index.cjs');
+const { desktopSupport, MIN_DESKTOP_VERSION } = require('./activation/native-contract.cjs');
 // Only the currently active session is reachable for deactivate(); every
 // service below is constructed per activate call, so a re-activated extension
 // never inherits state from a previous instance.
@@ -29,6 +30,12 @@ async function activate(context) {
   const log = (event, data) => output.appendLine(JSON.stringify({ time: new Date().toISOString(), event, ...(data || {}) }));
   // UI copy only: logs, config and protocol text never go through `t`.
   const i18n = createI18n({ language: () => vscode.env?.language, memento: context.globalState });
+  const support = desktopSupport(vscode.env?.appRoot);
+  if (support.status !== 'supported') {
+    log('desktop-support-unavailable', { status: support.status, ...(support.version ? { appVersion: support.version } : {}) });
+    vscode.window.showErrorMessage(i18n.t('notify.desktopSupportUnavailable', { version: MIN_DESKTOP_VERSION }));
+    return;
+  }
   const root = context.globalStorageUri.fsPath, configFile = path.join(root, 'config.json');
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   if (!admitStorage(root)) {

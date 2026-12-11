@@ -45,7 +45,7 @@ description: "改原生目录观测与缓存、CLI 缓存原地重写、代际�
   **`GetUserStatus` 有两种载荷形状，按 f1 的 wire type 判别**：响应是 `GetUserStatusResponse` 信封（f1 = `user_status` message，
   模型列表在其 f33），而 CLI 落盘的缓存是**裸 `UserStatus`**（f1 = `pro` bool，模型列表直接在 payload 的 f33）。`staleFusionUids` 现在扫描 payload 本身 + 它携带的每个 f1 message（覆盖 flat / 信封 / 裸三种形状）。`augmentCatalog` 接受
   `onSkip(code)`（`shape-unrecognized`/`transform-failed`），**三个 RPC 都接**（`GetCliTeamSettings` 的允许列表改写同样上报）；`refreshStaleCliCaches` 把「上报了 skip 且期望 uid 仍缺」记为失败码而非
-  `no-improvement`——**静默返回输入等于关掉这条链路的所有自检**，面板据此显示「未改动（原因）」而不是「无需重写」。bridge 侧不要把跳过码按进程去重（扩展宿主长期存活，
+  `no-improvement`——**静默返回输入等于关掉这条链路的所有自检**，面板据此显示「未改动（原因）」而不是「无需重写」。backend 转发侧不要把跳过码按进程去重（扩展宿主长期存活，
   形状在会话中途变化只会打一次），而是把它作为 `skipped` 字段**搭在每次响应都打的 `catalog` 行**上。回归防线是 `test/cli-cache.test.cjs` 的端到端用例（链路与事故全程见 forensics 卷）。
 - 加载 `src/extension.cjs` 的测试 fixture 必须 stub `./runtime/host/cli-cache.cjs`（或把 `dir` 指向临时目录），
   **绝不可触及真实 `~/.cache/devin/cli`**（fixture 误触真实缓存的事故叙述见 forensics 卷）；
@@ -63,11 +63,11 @@ description: "改原生目录观测与缓存、CLI 缓存原地重写、代际�
 - **自产 fusion 镜像在观测层就剔除**：proto 里 `fusion-*` 且无 f32 ⇒ 我们的行（实测见 forensics 卷），JSON 面无判据仍靠 `emittedUids`。
 - **prune 只信「足够完整」的响应**：本次 fusion 行不足已知一半时跳过并记 `native-prune-skipped`；分组 carry 只在无排序区观测时成立（sorts 与枚举皆空才清除）。
 
-- LS 观测到的允许集变更必须经 `catalog-sync` 的 `observeAllowedUids` 进入统一 commit：推进 `nativeRevision`，并触发面板、picker、缓存与 backend 推送；不得只替换集合后调用 `pushToBackend`（revision 已追平时会被门控挡住，随后被旧 backend 快照覆盖）。同集合的重排/重复值不算变更；停用/销毁后不接收回调。restricted → unrestricted 三态已实现（C3）：`collectAllowedUids` 三态、双通道 N=3 去抖、确认提交直接生效——细节见 `catalog-and-picker.md` 尾节。另注意：`observeNativeModels` 对**同值**条目也登记 `observed`（来源权威），但不 bump `nativeRevision`、不 fanout。两路观测的时序问题已改为宿主权威，见下节「双观测通道的权威归属」。
+- forward 观测到的允许集变更必须经 `catalog-sync` 的 `observeAllowedUids` 进入统一 commit：推进 `nativeRevision`，并触发面板、picker、缓存与 backend 推送；不得只替换集合后调用 `pushToBackend`（revision 已追平时会被门控挡住，随后被旧 backend 快照覆盖）。同集合的重排/重复值不算变更；停用/销毁后不接收回调。restricted → unrestricted 三态已实现（C3）：`collectAllowedUids` 三态、双通道 N=3 去抖、确认提交直接生效——细节见 `catalog-and-picker.md` 尾节。另注意：`observeNativeModels` 对**同值**条目也登记 `observed`（来源权威），但不 bump `nativeRevision`、不 fanout。两路观测的时序问题已改为宿主权威，见下节「双观测通道的权威归属」。
 
 ## 双观测通道的权威归属（allowlist 与条目合并）
 
-原生目录有两条观测通道（LS 桥 → `observeAllowedUids`/`observeNativeModels`；backend → `refreshNativeModels` 的 `GET /_runtime/native-models` 回显），且无版本/时序字段——**旧副本不能靠到达顺序赢**。
+原生目录观测来自宿主 auth-status（`observeNativeModels`）与 backend forward/缓存回显（含 allowlist），且无版本/时序字段——**旧副本不能靠到达顺序赢**。
 
 - **allowlist：宿主一经观测即为权威**。`observeAllowedUids` 接受非空集合后置 `nativeAllowedObserved`；
   此后 backend 回显永不覆盖本地集合（只记日志）。backend 回显仅用于**冷启动采纳一次**（宿主还没观测过时），

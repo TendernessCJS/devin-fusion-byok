@@ -9,6 +9,7 @@ A Devin user extension that brings your own model APIs (BYOK) into Devin's nativ
 - Does not modify the Devin app, needs no re-signing, and installs no certificates or system proxy.
 - Supports three API formats: OpenAI Responses, OpenAI Chat Completions and Anthropic Messages.
 - Third-party models can be used on their own; once enabled for a Fusion role, they can also be combined with other third-party or official models and picked directly in the Fusion card of Devin's model picker.
+- **Supports only Devin 3.17.16 or later on macOS**: older versions are explicitly not activated, and no compatibility is assured for future versions until re-verified.
 
 This page covers installing, getting started and uninstalling. The full documentation is in Chinese in [README.md](README.md).
 

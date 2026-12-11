@@ -36,7 +36,7 @@ DeepSeek Anthropic provider 的 4816 条记录中有 8 条非 success；当时�
 
 - `src/protocol/inference.cjs` 的 `serveChat`：发送前启动 `firstResponseLimit`，默认 **120000 ms**；fetch 返回响应头后清除。随后对每次流读取启动默认 **120000 ms** 的 idleLimit，成功读取后清除。因此前者是响应头等待预算，后者是逐次读取的空闲预算，不是整次请求的总时长。
 - `src/runtime/backend.cjs` 命中 BYOK route 后直接调用 `serveChat`，未传 timeouts，实际使用默认值。
-- `src/runtime/bridge.cjs` 的 `forward` 另有 connect/headers/body 预算，普通 headers/body 默认也是 120000 ms，但它属于转发路径。**不能仅凭相同数字认定 bridge 位于上述 BYOK 推理的必经链路，也不能要求放宽时两处一律同步修改**；应先确认请求实际走哪条路径。推送 RPC 的独立长空闲预算仍按 runtime 规则处理。
+- `src/runtime/forward.cjs` 的 `forward` 另有 connect/headers/body 预算，普通 headers/body 默认也是 120000 ms，但它属于转发路径。**不能仅凭相同数字认定 forward 位于上述 BYOK 推理的必经链路，也不能要求放宽时两处一律同步修改**；应先确认请求实际走哪条路径。推送 RPC 的独立长空闲预算仍按 runtime 规则处理。
 
 ## 后续判断边界
 

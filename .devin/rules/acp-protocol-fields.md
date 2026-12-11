@@ -112,7 +112,7 @@ trigger: model_decision
 - **CLI 侧 `GetUserStatus` 与渲染端不是同一个 service**（2026-10-18 实测）：CLI 打到 api server 的是
   `exa.seat_management_pb.SeatManagementService/GetUserStatus`（伴随 `SeatManagementService/GetCliTeamSettings` 与
   `api_server_pb.ApiServerService/GetCliModelConfigs`，一次认证引导共 7 条：`GetUserStatus`×5、其余各 1）；渲染端经 LS 走的是
-  `exa.language_server_pb.LanguageServerService/GetUserStatus`。`bridge.cjs` 的 CATALOG 正则**两者都覆盖**；`cli-cache.cjs` 的
+  `exa.language_server_pb.LanguageServerService/GetUserStatus`。`forward.cjs` 的 CATALOG 正则**两者都覆盖**；`cli-cache.cjs` 的
   `CACHE_PREFIX_RPC` 里 `user_status` 写的是 language_server 路径，**这不是 bug**——`catalog/augment.cjs` 的 `rpcShape` 只取路径最后一段方法名。
   重构时别把两处「统一」成一个路径，那会让其中一侧静默不再被 augment。
 

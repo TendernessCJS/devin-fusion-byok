@@ -10,8 +10,8 @@ const vm = require('node:vm');
 const { startBackend } = require('../src/runtime/backend.cjs');
 const { controlFile } = require('../src/runtime/contract.cjs');
 const { runtimeIdentity } = require('../src/runtime/source-identity.cjs');
-const { readNativeModels } = require('../src/runtime/host/native-models.cjs');
-const { collect } = require('../src/runtime/bridge.cjs');
+const { readNativeModels, pushNativeModels } = require('../src/runtime/host/native-models.cjs');
+const { collect } = require('../src/runtime/forward.cjs');
 const { createManager } = require('../src/panel/manager.cjs');
 const { buildCatalog, buildRoleLists, collectAllowedUids } = require('../src/catalog.cjs');
 const { loadNativeCache } = require('../src/runtime/native-cache.cjs');
@@ -42,7 +42,7 @@ async function backendFixture(t, { natives = upstream, hold = false } = {}) {
     module, exports: module.exports, __dirname: path.dirname(filename),
     process, Buffer, URL, AbortController, setTimeout, clearTimeout,
     require(name) {
-      if (name === './bridge.cjs') return {
+      if (name === './forward.cjs') return {
         collect,
         async forward(req, res, target, options) {
           forwarded.push({ target: target.href, url: req.url });
@@ -215,16 +215,39 @@ test('readNativeModels never retries identity rejections', async t => {
   assert.equal(calls, 1, 'identity failures are not connection failures and must not be retried');
 });
 
+test('pushNativeModels pins the expected backend instance before control access or POST', async t => {
+  const f = await backendFixture(t);
+  const model = { uid: 'swe-2-high', label: 'P', disabled: false, isModelRouter: false, harnessUids: ['h'] };
+  const requested = [];
+  const request = (url, options) => {
+    requested.push({ url: String(url), method: options?.method || 'GET' });
+    return fetch(url, options);
+  };
+  const originalRead = fs.readFileSync;
+  let controlReads = 0;
+  fs.readFileSync = (file, ...args) => {
+    if (String(file).endsWith('runtime-control.json')) controlReads += 1;
+    return originalRead(file, ...args);
+  };
+  let result;
+  try {
+    result = await pushNativeModels({ root: f.root, port: f.backend.port, models: [model], expectedInstance: 'not-this-backend', request });
+  } finally { fs.readFileSync = originalRead; }
+  assert.deepEqual(result, { pushed: 0, reason: 'identity' });
+  assert.equal(controlReads, 0, 'an instance mismatch must stop before opening the control receipt');
+  assert.deepEqual(requested, [{ url: f.base + '/health', method: 'GET' }], 'the mismatch never reaches the ingest POST');
+});
+
 // A minimal stand-in backend: the real backend only ever serves normalized
 // entries, so proving the reader keeps failing closed on malformed payloads
 // needs a server that can emit them.
-async function fakeCatalogBackend(t, { models, allowedUids }) {
+async function fakeCatalogBackend(t, { models, allowedUids, allowedMode }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dfbyok-fake-'));
   const identity = runtimeIdentity(root);
   const instanceId = 'fake-instance';
   const token = 'f'.repeat(64);
   fs.writeFileSync(controlFile(root), JSON.stringify({ rootId: identity.rootId, instanceId, sourceId: identity.sourceId, token }));
-  let payload = { instanceId, models, ...(allowedUids ? { allowedUids } : {}) };
+  let payload = { instanceId, models, ...(allowedUids ? { allowedUids } : {}), ...(allowedMode ? { allowedMode } : {}) };
   const server = http.createServer((req, res) => {
     if (req.url === '/health') {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -250,9 +273,10 @@ test('readNativeModels returns canonical observation fields through the shared n
       maxTokens: 200000, maxOutputTokens: 4096, supportsImages: true,
       sidekickDimension: { order: 2, name: 'S', fastModeOrder: 1 },
       fusionMetadata: [{ key: 'Sidekick', order: 2, name: 'S' }] },
-  ], allowedUids: ['swe-full', 'dfbyok-own', 'swe-full'] });
+  ], allowedUids: ['swe-full', 'dfbyok-own', 'swe-full'], allowedMode: 'restricted' });
   const result = await readNativeModels({ root: backend.root, port: backend.port });
   assert.equal(result.status, 'ready');
+  assert.equal(result.instanceId, 'fake-instance');
   const [record] = result.models;
   assert.equal(record.familyUid, 'fam-full');
   assert.equal(record.kind, 3);
@@ -264,6 +288,21 @@ test('readNativeModels returns canonical observation fields through the shared n
   assert.equal(record.maxOutputTokens, 4096);
   assert.equal(record.supportsImages, true);
   assert.deepEqual(result.allowedUids, ['swe-full'], 'the allowlist is deduped, sorted and stripped of own uids');
+  assert.equal(result.allowedMode, 'restricted');
+});
+
+test('readNativeModels requires an explicit empty array for unrestricted mode', async t => {
+  const f = await fakeCatalogBackend(t, { models: [] });
+  f.setPayload({ models: [], allowedMode: 'unrestricted' });
+  assert.equal((await readNativeModels({ root: f.root, port: f.port })).allowedMode, 'unknown',
+    'a missing uid array is not proof of unrestricted access');
+  f.setPayload({ models: [], allowedMode: 'unrestricted', allowedUids: ['swe-full'] });
+  assert.equal((await readNativeModels({ root: f.root, port: f.port })).allowedMode, 'unknown',
+    'a nonempty uid array contradicts unrestricted mode');
+  f.setPayload({ models: [], allowedMode: 'unrestricted', allowedUids: [] });
+  assert.equal((await readNativeModels({ root: f.root, port: f.port })).allowedMode, 'unrestricted');
+  f.setPayload({ models: [], allowedMode: 'restricted', allowedUids: ['swe-full'] });
+  assert.equal((await readNativeModels({ root: f.root, port: f.port })).allowedMode, 'restricted');
 });
 
 test('readNativeModels still fails closed on malformed catalog entries', async t => {
@@ -408,30 +447,51 @@ test('readNativeModels passes a valid family uid through and ignores malformed o
     'non-string family ids are dropped, not thrown');
 });
 
-test('a stale backend allowlist echo cannot overwrite the host set', async () => {
-  const f = syncFixture({ read: async () => ({ status: 'ready', models: [], allowedUids: ['A1'] }) });
-  // This scenario presupposes an already-authoritative catalog: the real
-  // refresh path (ready + A1) establishes authority, so the echo semantics
-  // being tested are independent of the first-authority bump.
+test('verified backend echoes transition the allowlist without moving the model revision', async () => {
+  const base = { status: 'ready', models: [OBSERVED_ENTRY], instanceId: 'backend-a' };
+  let result = { ...base, allowedUids: ['A1'], allowedMode: 'restricted' };
+  const f = syncFixture({ read: async () => result });
+  assert.equal(f.sync.read().allowedMode, 'unknown', 'cold start has no verified allowlist verdict');
   await f.sync.refresh();
-  f.sync.observeAllowed({ kind: 'restricted', uids: ['A1', 'A2'] });
+  assert.equal(f.sync.read().allowedMode, 'restricted');
+  assert.deepEqual([...f.sync.read().allowedUids], ['A1']);
   const revision = f.sync.diagnostics().revision;
+  const changes = f.changes();
+
+  result = { ...base, allowedUids: ['A2'], allowedMode: 'restricted' };
   await f.sync.refresh();
-  assert.deepEqual([...f.sync.read().allowedUids].sort(), ['A1', 'A2'],
-    'an older backend echo must not roll back the host-observed allowlist');
-  assert.equal(f.sync.diagnostics().revision, revision, 'an advisory echo must not advance the revision');
+  assert.deepEqual([...f.sync.read().allowedUids], ['A2']);
+  result = { ...base, allowedUids: [], allowedMode: 'unrestricted' };
+  await f.sync.refresh();
+  assert.equal(f.sync.read().allowedMode, 'unrestricted');
+  assert.equal(f.sync.read().allowedUids.size, 0);
+  result = { ...base, allowedUids: ['B1'], allowedMode: 'restricted' };
+  await f.sync.refresh();
+  assert.equal(f.sync.read().allowedMode, 'restricted');
+  assert.deepEqual([...f.sync.read().allowedUids], ['B1']);
+  assert.equal(f.sync.diagnostics().revision, revision,
+    'allowlist-only transitions are UI/cache state, not a model upload revision');
+  assert.equal(f.changes(), changes + 3, 'every echo refresh still commits the UI/cache publication');
 });
 
-test('the first backend allowlist echo is adopted once, then the host stays authoritative', async () => {
-  let result = { status: 'ready', models: [], allowedUids: ['A1'] };
+test('missing or malformed echoes retain the last verified allowlist', async () => {
+  const base = { status: 'ready', models: [OBSERVED_ENTRY], instanceId: 'backend-a' };
+  let result = { ...base, allowedUids: ['B1'], allowedMode: 'restricted' };
   const f = syncFixture({ read: async () => result });
   await f.sync.refresh();
-  assert.deepEqual([...f.sync.read().allowedUids], ['A1'], 'cold start adopts the backend verdict once');
-  result = { status: 'ready', models: [], allowedUids: ['A2'] };
-  await f.sync.refresh();
-  assert.deepEqual([...f.sync.read().allowedUids], ['A1'], 'a later divergent echo does not replace the adopted set');
-  assert.ok(f.logs.some(line => line.event === 'native-allowed-diverged'),
-    'the divergence must be observable in logs');
+  assert.deepEqual([...f.sync.read().allowedUids], ['B1']);
+  for (const next of [
+    { status: 'unavailable', models: [] },
+    { ...base },
+    { ...base, allowedUids: ['X1'], allowedMode: 'unrestricted' },
+    { ...base, allowedUids: ['X1'], allowedMode: 'unknown' },
+    { status: 'empty', models: [], instanceId: 'backend-a', allowedUids: [], allowedMode: 'restricted' },
+  ]) {
+    result = next;
+    await f.sync.refresh();
+    assert.equal(f.sync.read().allowedMode, 'restricted');
+    assert.deepEqual([...f.sync.read().allowedUids], ['B1']);
+  }
 });
 
 test('a host-observed uid wins label and disabled over a stale backend copy', async () => {
@@ -454,81 +514,67 @@ test('backend-only entries are still adopted into the published view', async () 
   assert.ok(f.sync.read().models.some(e => e.uid === 'swe-2-high'));
 });
 
-test('a backend that lost the allowlist is force-pushed the host set', async () => {
-  const f = syncFixture({ read: async () => ({ status: 'ready', models: [], allowedUids: [] }),
-    pushIntervalMs: 0, push: () => Promise.resolve({ pushed: 1 }) });
-  await f.sync.refresh();
+test('host observations push models only', async () => {
+  const f = syncFixture({ pushIntervalMs: 0, push: () => Promise.resolve({ pushed: 1, count: 1 }) });
   f.sync.observeModels([OBSERVED_ENTRY]);
-  f.sync.observeAllowed({ kind: 'restricted', uids: ['A1', 'A2'] });
-  // Let the ordinary throttled push land so the revision gate has nothing new.
-  await new Promise(resolve => setTimeout(resolve, 30));
-  const before = f.pushes.length;
-  await f.sync.refresh();
-  assert.equal(f.sync.diagnostics().pushStale, true, 'an empty echo against a host-observed set arms the forced repush');
-  assert.ok(f.logs.some(line => line.event === 'native-allowed-backend-lost'));
-  await new Promise(resolve => setTimeout(resolve, 30));
-  // Seeding lastPushedRevision by hand could fake-pass a broken gate, so this
-  // goes through the real push path: only the forced repush may fire here.
-  assert.ok(f.pushes.length > before, 'the forced push must fire even when the revision gate has nothing new');
-  assert.deepEqual([...f.pushes.at(-1).allowedUids].sort(), ['A1', 'A2'],
-    'the repush carries the host allowlist, not the backend echo');
-});
-
-test('three consecutive unrestricted observations flip the mode and push it', async () => {
-  const f = syncFixture();
-  f.sync.observeModels([OBSERVED_ENTRY]);
-  f.sync.observeAllowed({ kind: 'restricted', uids: ['A1', 'A2'] });
-  for (let i = 0; i < 3; i++) f.sync.observeAllowed({ kind: 'unrestricted' });
-  assert.equal(f.sync.read().allowedMode, 'unrestricted');
-  assert.equal(f.sync.read().allowedUids.size, 0, 'flipping clears the restricted set');
-  assert.equal(f.logs.filter(line => line.event === 'native-allowed-cleared').length, 1);
-  await new Promise(resolve => setTimeout(resolve, 30));
-  assert.equal(f.pushes.at(-1).allowedMode, 'unrestricted', 'the push carries the lifted restriction');
-});
-
-test('two consecutive unrestricted observations do not flip', () => {
-  const f = syncFixture();
-  f.sync.observeAllowed({ kind: 'restricted', uids: ['A1'] });
-  f.sync.observeAllowed({ kind: 'unrestricted' });
-  f.sync.observeAllowed({ kind: 'unrestricted' });
-  assert.equal(f.sync.read().allowedMode, 'restricted');
-  assert.ok(f.sync.read().allowedUids.has('A1'), 'the weak empty signal stays debounced');
-});
-
-test('an unrestricted backend echo against an unrestricted host is agreement, not loss', async () => {
-  const f = syncFixture({ read: async () => ({ status: 'ready', models: [], allowedUids: [], allowedMode: 'unrestricted' }) });
-  f.sync.observeAllowed({ kind: 'restricted', uids: ['A1'] });
-  for (let i = 0; i < 3; i++) f.sync.observeAllowed({ kind: 'unrestricted' });
-  await f.sync.refresh();
-  assert.equal(f.logs.some(line => line.event === 'native-allowed-backend-lost'), false,
-    'an empty echo consistent with the host mode must not arm the repush');
-  assert.equal(f.sync.read().allowedMode, 'unrestricted');
-});
-
-test('a single restricted observation restores restricted mode without debounce', async () => {
-  const f = syncFixture();
-  f.sync.observeModels([OBSERVED_ENTRY]);
-  f.sync.observeAllowed({ kind: 'restricted', uids: ['A1'] });
-  for (let i = 0; i < 3; i++) f.sync.observeAllowed({ kind: 'unrestricted' });
-  assert.equal(f.sync.read().allowedMode, 'unrestricted');
-  f.sync.observeAllowed({ kind: 'restricted', uids: ['B1'] });
-  assert.equal(f.sync.read().allowedMode, 'restricted', 'the first restricted verdict restores immediately');
-  assert.deepEqual([...f.sync.read().allowedUids], ['B1']);
-  await new Promise(resolve => setTimeout(resolve, 30));
+  const deadline = Date.now() + 1000;
+  while (!f.pushes.length && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(f.pushes.length, 'the observation eventually reaches the push path');
   const push = f.pushes.at(-1);
-  assert.equal(push.allowedMode, 'restricted');
-  assert.deepEqual(JSON.parse(JSON.stringify(push.allowedUids)), ['B1']);
+  assert.deepEqual(JSON.parse(JSON.stringify(push.models.map(entry => entry.uid))), ['swe-2-high']);
+  assert.equal(Object.hasOwn(push, 'allowedUids'), false, 'the host never uploads the backend-owned uid list');
+  assert.equal(Object.hasOwn(push, 'allowedMode'), false, 'the host never uploads the backend-owned mode');
 });
 
-test('a host that never observed a restricted verdict ignores unrestricted streaks', () => {
-  const f = syncFixture();
-  for (let i = 0; i < 3; i++) f.sync.observeAllowed({ kind: 'unrestricted' });
-  assert.equal(f.sync.read().allowedMode, 'restricted',
-    'without a prior restricted observation the weak signal never flips');
-  assert.equal(f.logs.some(line => line.event === 'native-allowed-cleared'), false);
+test('a verified backend replacement forces a models-only repopulation push', async () => {
+  let result = { status: 'ready', models: [], instanceId: 'backend-a', allowedUids: ['A1'], allowedMode: 'restricted' };
+  const f = syncFixture({ read: async () => result, pushIntervalMs: 0, push: () => Promise.resolve({ pushed: 1, count: 1 }) });
+  await f.sync.refresh();
+  f.sync.observeModels([OBSERVED_ENTRY]);
+  let deadline = Date.now() + 1000;
+  while (!f.pushes.length && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(f.pushes.length, 1, 'the initial observation push has landed');
+  const before = f.pushes.length;
+  result = { ...result, instanceId: 'backend-b' };
+  await f.sync.refresh();
+  deadline = Date.now() + 1000;
+  while (f.pushes.length === before && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(f.pushes.length > before, 'a verified replacement must repopulate the model payload even without a revision change');
+  const push = f.pushes.at(-1);
+  assert.equal(Object.hasOwn(push, 'allowedUids'), false);
+  assert.equal(Object.hasOwn(push, 'allowedMode'), false);
+  assert.equal(push.expectedInstance, 'backend-b', 'the push pins itself to the backend instance observed before scheduling');
+  assert.equal(f.sync.diagnostics().pushStale, false, 'an accepted repopulation clears the forced-push state');
 });
 
-test('the control endpoint validates the mode before mutating state', async t => {
+test('a failed backend replacement repopulation stays eligible until success', async () => {
+  let result = { status: 'ready', models: [], instanceId: 'backend-a', allowedUids: ['A1'], allowedMode: 'restricted' };
+  let fail = false;
+  const f = syncFixture({ read: async () => result, pushIntervalMs: 0,
+    push: () => Promise.resolve(fail ? { pushed: 0, reason: 'unavailable' } : { pushed: 1, count: 1 }) });
+  await f.sync.refresh();
+  f.sync.observeModels([OBSERVED_ENTRY]);
+  let deadline = Date.now() + 1000;
+  while (!f.pushes.length && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(f.pushes.length, 1, 'the initial observation push has landed');
+  fail = true;
+  result = { ...result, instanceId: 'backend-b' };
+  const beforeFailure = f.pushes.length;
+  await f.sync.refresh();
+  deadline = Date.now() + 1000;
+  while (f.pushes.length === beforeFailure && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(f.pushes.length > beforeFailure, 'the replacement repopulation is attempted');
+  assert.equal(f.sync.diagnostics().pushStale, true, 'failure must not consume the forced repush');
+  fail = false;
+  const beforeSuccess = f.pushes.length;
+  await f.sync.refresh();
+  deadline = Date.now() + 1000;
+  while (f.pushes.length === beforeSuccess && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(f.pushes.length > beforeSuccess, 'the still-stale payload is retried on a later refresh');
+  assert.equal(f.sync.diagnostics().pushStale, false, 'only actual success clears the forced repush');
+});
+
+test('the control endpoint rejects legacy allowlist keys before mutating state', async t => {
   const f = await backendFixture(t);
   const control = JSON.parse(fs.readFileSync(controlFile(f.root), 'utf8'));
   const auth = { authorization: 'Bearer ' + control.token };
@@ -536,20 +582,23 @@ test('the control endpoint validates the mode before mutating state', async t =>
   const post = payload => fetch(f.base + '/_runtime/native-models', { method: 'POST',
     headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(payload) });
   const get = async () => (await fetch(f.base + '/_runtime/native-models', { headers: auth })).json();
-  let response = await post({ models: [entry], allowedMode: 'unrestricted', allowedUids: ['sneaky'] });
-  assert.equal(response.status, 400, 'unrestricted plus a uid list is an inconsistent payload');
+  for (const legacy of [{ allowedUids: ['sneaky'] }, { allowedMode: 'unrestricted' }]) {
+    const response = await post({ models: [entry], ...legacy });
+    assert.equal(response.status, 400, JSON.stringify(Object.keys(legacy)) + ' is no longer a writable field');
+  }
   let body = await get();
+  assert.equal(body.models.length, 0, 'the rejected payload never reached the model entries');
   assert.equal(body.allowedMode, 'restricted', 'the rejected payload never reached the allowlist');
-  response = await post({ models: [entry], allowedMode: 'bogus' });
-  assert.equal(response.status, 400);
-  response = await post({ models: [entry], allowedMode: 'unrestricted' });
-  assert.equal(response.status, 200);
+  assert.deepEqual(body.allowedUids, []);
+  const response = await post({ models: [entry] });
+  assert.equal(response.status, 200, 'the models-only payload remains accepted');
   body = await get();
-  assert.equal(body.allowedMode, 'unrestricted');
+  assert.equal(body.models.length, 1);
+  assert.equal(body.allowedMode, 'restricted', 'a models-only ingest cannot widen the CLI-owned allowlist');
   assert.deepEqual(body.allowedUids, []);
 });
 
-test('a legacy cache without allowedMode stays restricted and legacy posts still work', async t => {
+test('a legacy cache without allowedMode stays restricted', async t => {
   const cacheRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dfbyok-cache-'));
   t.after(() => fs.rmSync(cacheRoot, { recursive: true, force: true }));
   const file = path.join(cacheRoot, 'native-cache.json');
@@ -557,16 +606,6 @@ test('a legacy cache without allowedMode stays restricted and legacy posts still
   const seeded = loadNativeCache(file);
   assert.equal(seeded.allowedMode, 'restricted', 'a missing key can never lift a restriction');
   assert.deepEqual(seeded.allowedUids, ['a1', 'a2']);
-  const f = await backendFixture(t);
-  const control = JSON.parse(fs.readFileSync(controlFile(f.root), 'utf8'));
-  const entry = { uid: 'swe-2-high', label: 'P', disabled: false, isModelRouter: false, harnessUids: ['h'] };
-  const response = await fetch(f.base + '/_runtime/native-models', { method: 'POST',
-    headers: { authorization: 'Bearer ' + control.token, 'content-type': 'application/json' },
-    body: JSON.stringify({ models: [entry], allowedUids: ['swe-2-high'] }) });
-  assert.equal(response.status, 200, 'an old client without a mode field posts restricted as before');
-  const body = await (await fetch(f.base + '/_runtime/native-models', { headers: { authorization: 'Bearer ' + control.token } })).json();
-  assert.equal(body.allowedMode, 'restricted');
-  assert.deepEqual(body.allowedUids, ['swe-2-high']);
 });
 
 test('collectAllowedUids reports a three-state verdict', () => {
@@ -612,7 +651,7 @@ async function rawForwardFixture(t, respond) {
   fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ providers: [] }));
   const filename = path.resolve(__dirname, '../src/runtime/backend.cjs');
   const realRequire = createRequire(filename);
-  const realBridge = realRequire('./bridge.cjs');
+  const realForward = realRequire('./forward.cjs');
   const module = { exports: {} };
   const upstream = http.createServer(async (req, res) => {
     req.resume();
@@ -623,10 +662,10 @@ async function rawForwardFixture(t, respond) {
     module, exports: module.exports, __dirname: path.dirname(filename),
     process, Buffer, URL, AbortController, setTimeout, clearTimeout,
     require(name) {
-      if (name === './bridge.cjs') return {
-        collect: realBridge.collect,
+      if (name === './forward.cjs') return {
+        collect: realForward.collect,
         forward: (request, response, target, options) =>
-          realBridge.forward(request, response, new URL(request.url, 'http://127.0.0.1:' + upstream.address().port), options),
+          realForward.forward(request, response, new URL(request.url, 'http://127.0.0.1:' + upstream.address().port), options),
       };
       return realRequire(name);
     },
@@ -653,14 +692,18 @@ async function rawForwardFixture(t, respond) {
 }
 
 test('the raw CLI channel needs three consecutive empty verdicts to lift a restriction', async t => {
-  let statusCode = 200, payload = { allowedModelUids: [] };
+  let statusCode = 200, payload = { allowedModelUids: ['A1'] };
   const f = await rawForwardFixture(t, (req, res) => {
     res.writeHead(statusCode, { 'content-type': 'application/json' });
     res.end(JSON.stringify(payload));
   });
   const entry = { uid: 'swe-2-high', label: 'P', disabled: false, isModelRouter: false, harnessUids: ['h'] };
-  assert.equal(await f.post({ models: [entry], allowedUids: ['A1'] }), 200);
-  assert.equal((await f.get()).allowedMode, 'restricted');
+  assert.equal(await f.post({ models: [entry] }), 200);
+  await f.cli();
+  payload = { allowedModelUids: [] };
+  let seeded = await f.get();
+  assert.equal(seeded.allowedMode, 'restricted');
+  assert.deepEqual(seeded.allowedUids, ['A1']);
   await f.cli();
   assert.equal((await f.get()).allowedMode, 'restricted', 'one empty verdict is a weak signal');
   await f.cli();
@@ -689,12 +732,25 @@ test('the raw CLI channel needs three consecutive empty verdicts to lift a restr
   payload = { allowedModelUids: [] };
   await f.cli();
   await f.cli();
-  assert.equal(await f.post({ models: [entry], allowedUids: ['C1'] }), 200);
+  body = await f.get();
+  assert.equal(body.allowedMode, 'restricted');
+  assert.deepEqual(body.allowedUids, ['C1']);
+  const extra = { uid: 'swe-2-extra', label: 'X', disabled: false, isModelRouter: false, harnessUids: ['h'] };
+  assert.equal(await f.post({ models: [extra], allowedUids: ['D1'] }), 400,
+    'a legacy allowlist write is rejected before ingest');
+  body = await f.get();
+  assert.equal(body.models.some(model => model.uid === 'swe-2-extra'), false,
+    'the rejected payload never mutated the model entries');
+  assert.equal(body.allowedMode, 'restricted');
+  assert.deepEqual(body.allowedUids, ['C1'], 'the rejected payload never mutated the CLI-owned list');
+  assert.equal(await f.post({ models: [extra] }), 200, 'models-only ingest remains accepted');
+  body = await f.get();
+  assert.equal(body.models.some(model => model.uid === 'swe-2-extra'), true);
+  assert.equal(body.allowedMode, 'restricted');
+  assert.deepEqual(body.allowedUids, ['C1'], 'models-only ingest preserves the CLI-owned list');
   await f.cli();
-  assert.equal((await f.get()).allowedMode, 'restricted',
-    'a confirmed host submission resets the raw streak even when nothing changed');
-  assert.equal(await f.post({ models: [entry], allowedMode: 'unrestricted' }), 200);
-  assert.equal((await f.get()).allowedMode, 'unrestricted', 'a confirmed unrestricted applies without the streak');
+  assert.equal((await f.get()).allowedMode, 'unrestricted',
+    'neither accepted nor rejected host ingests reset the raw empty streak');
 });
 
 test('a status flip into authority bumps the revision even with identical models', async () => {
@@ -757,14 +813,49 @@ test('whenAuthoritative resolves immediately once the catalog is already authori
   assert.equal(resolved, true, 'no further refresh is needed once authority is established');
 });
 
-test('whenAuthoritative never rejects and stop() leaves the wait pending', async () => {
+test('whenAuthoritative resolves false when the generation stops', async () => {
   const f = syncFixture({ read: async () => ({ status: 'unavailable', models: [] }) });
-  let settled = false;
-  void f.sync.whenAuthoritative().then(() => { settled = true; }, () => { settled = true; });
+  let settled = false, ready;
+  void f.sync.whenAuthoritative().then(value => { settled = true; ready = value; }, () => { settled = true; });
   await f.sync.refresh();
   f.sync.stop();
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(settled, false, 'a stopped sync neither resolves nor rejects the wait');
+  assert.equal(settled, true, 'stop settles the wait without rejecting it');
+  assert.equal(ready, false, 'a stopped generation reports no authority');
+});
+
+test('an aborted authoritative wait resolves false while a later wait still flips true', async () => {
+  let result = { status: 'unavailable', models: [] };
+  const f = syncFixture({ read: async () => result });
+  const abort = new AbortController();
+  const values = [];
+  void f.sync.whenAuthoritative({ signal: abort.signal }).then(value => values.push(value));
+  await f.sync.refresh();
+  abort.abort();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(values, [false], 'caller cancellation resolves only its own wait as false');
+  void f.sync.whenAuthoritative().then(value => values.push(value));
+  result = { status: 'ready', models: [OBSERVED_ENTRY] };
+  await f.sync.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(values, [false, true], 'a new waiter survives the older cancellation and follows authority');
+});
+
+test('stop aborts an in-flight push and its late success cannot acknowledge the revision', async () => {
+  let finishPush;
+  const pending = new Promise(resolve => { finishPush = resolve; });
+  const f = syncFixture({ pushIntervalMs: 0, push: () => pending });
+  f.sync.observeModels([OBSERVED_ENTRY]);
+  const deadline = Date.now() + 1000;
+  while (!f.pushes.length && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(f.pushes.length, 1, 'the push is in flight');
+  assert.equal(f.sync.diagnostics().lastPushedRevision, 0);
+  f.sync.stop();
+  assert.equal(f.pushes[0].signal.aborted, true, 'stop cancels the in-flight push');
+  finishPush({ pushed: 1, count: 1 });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.sync.diagnostics().lastPushedRevision, 0, 'the late response must not advance the acknowledgement');
 });
 
 test('read() snapshots cannot mutate the published catalog', () => {

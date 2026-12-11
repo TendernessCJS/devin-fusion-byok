@@ -2,12 +2,12 @@
 // Read-only contract-drift snapshot for release evidence. Reuses the probe's
 // artifact classification and marker tables — never writes, never touches caches.
 const fs = require('node:fs');
-const { REQUIRED, INFORMATIONAL, inspectArtifacts, sha256, scanMarkers, authStoreStatus } =
+const { REQUIRED, INFORMATIONAL, inspectArtifacts, sha256, scanMarkers, authStoreStatus, appVersionOf } =
   require('../src/activation/native-contract.cjs');
 
 const DEFAULT_EXT = '/Applications/Devin.app/Contents/Resources/app/extensions/windsurf';
-const KEYS = ['cli', 'ls', 'desktop', 'acp', 'exthost'];
-const NAMES = { cli: 'CLI 二进制', ls: 'LS 二进制', desktop: '桌面主 bundle',
+const KEYS = ['cli', 'desktop', 'acp', 'exthost'];
+const NAMES = { cli: 'CLI 二进制', desktop: '桌面主 bundle',
   acp: 'ACP 客户端 bundle', exthost: '扩展宿主 bundle' };
 
 function usage() {
@@ -30,10 +30,7 @@ if (!fs.existsSync(extensionPath)) usage();
   const { files, stat, missing, code } = inspectArtifacts(extensionPath);
   const report = { version: null, artifacts: {}, missing: {}, informational: {},
     authStore: authStoreStatus(), status: 'ok' };
-  try {
-    const plist = fs.readFileSync(files.plist, 'utf8');
-    report.version = (plist.match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/) || [])[1] || null;
-  } catch {}
+  report.version = appVersionOf(files.plist);
   for (const key of KEYS) {
     const entry = { role: NAMES[key], path: files[key], exists: false, bytes: null, sha256: null, required: {}, informational: {} };
     // exists/bytes come from a local stat so an oversized file is still
@@ -55,9 +52,12 @@ if (!fs.existsSync(extensionPath)) usage();
   if (code) { report.status = 'unavailable'; report.code = code; }
   for (const key of KEYS) {
     const entry = report.artifacts[key];
-    for (const marker of missing[key] || []) missingAdd(report, key, marker);
     const reqMiss = REQUIRED[key].filter(m => entry.required[m] === 'missing');
-    if (reqMiss.length) reqMiss.forEach(m => missingAdd(report, key, m));
+    if (reqMiss.length) missing[key] = (missing[key] || []).concat(reqMiss);
+  }
+  for (const key of KEYS) {
+    const entry = report.artifacts[key];
+    for (const marker of missing[key] || []) missingAdd(report, key, marker);
     const infoMiss = (INFORMATIONAL[key] || []).filter(m => entry.informational[m] === 'missing');
     if (infoMiss.length) report.informational[key] = infoMiss;
   }

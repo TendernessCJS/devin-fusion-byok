@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { checkNativeContract, scanMarkers, sha256, artifacts, PROBE_VERSION, REQUIRED, INFORMATIONAL } = require('../src/activation/native-contract.cjs');
+const { checkNativeContract, scanMarkers, sha256, artifacts, desktopSupport, MIN_DESKTOP_VERSION, PROBE_VERSION, REQUIRED, INFORMATIONAL } = require('../src/activation/native-contract.cjs');
 
 const { after } = require('node:test');
 const roots = [];
@@ -17,14 +17,13 @@ const tmpdir = () => {
 after(() => { for (const root of roots) fs.rmSync(root, { recursive: true, force: true }); });
 
 const ALL_CLI = [...REQUIRED.cli, ...INFORMATIONAL.cli];
-const ALL_LS = [...REQUIRED.ls, ...INFORMATIONAL.ls];
 const ALL_DESKTOP = [...REQUIRED.desktop, ...(INFORMATIONAL.desktop || [])];
 const ALL_ACP = [...REQUIRED.acp, ...INFORMATIONAL.acp];
 const ALL_EXTHOST = [...REQUIRED.exthost, ...INFORMATIONAL.exthost];
 
 // Production layout: extensionPath is the windsurf extension dir itself
 // (what vscode.extensions.getExtension reports), not the devin subdir.
-function fakeApp({ cliMarkers = ALL_CLI, lsMarkers = ALL_LS,
+function fakeApp({ cliMarkers = ALL_CLI,
     desktopMarkers = ALL_DESKTOP, acpMarkers = ALL_ACP, exthostMarkers = ALL_EXTHOST,
     version = '3.11.216' } = {}) {
   const root = tmpdir();
@@ -36,7 +35,6 @@ function fakeApp({ cliMarkers = ALL_CLI, lsMarkers = ALL_LS,
     fs.writeFileSync(file, Buffer.concat(markers.map(m => Buffer.from(m))));
   };
   write(path.join(ext, 'devin', 'bin', 'devin'), cliMarkers);
-  write(path.join(ext, 'bin', 'language_server_macos_arm'), lsMarkers);
   write(path.join(app, 'out', 'vs', 'workbench', 'workbench.desktop.main.js'), desktopMarkers);
   write(path.join(ext, 'dist', 'extension.js'), acpMarkers);
   write(path.join(app, 'out', 'vs', 'workbench', 'api', 'node', 'extensionHostProcess.js'), exthostMarkers);
@@ -46,6 +44,17 @@ function fakeApp({ cliMarkers = ALL_CLI, lsMarkers = ALL_LS,
     files: artifacts(ext) };
 }
 
+test('the probe surface no longer includes the retired LS artifact or hidden API markers', () => {
+  const { files } = fakeApp();
+  assert.deepEqual(Object.keys(REQUIRED).sort(), ['acp', 'cli', 'desktop', 'exthost']);
+  assert.equal(Object.hasOwn(REQUIRED, 'ls'), false);
+  assert.equal(Object.hasOwn(INFORMATIONAL, 'ls'), false);
+  assert.equal(Object.hasOwn(files, 'ls'), false);
+  for (const marker of ['windsurfLanguageServer', 'setPort']) assert.equal(REQUIRED.exthost.includes(marker), false);
+  assert.ok(REQUIRED.acp.includes('GetUserJwt'));
+  assert.ok(REQUIRED.acp.includes('GetWebSearchResults'));
+});
+
 test('first run scans, reports ok and writes a signature-keyed cache', async () => {
   const { extensionPath, cacheFile, files } = fakeApp();
   const logs = [];
@@ -54,13 +63,36 @@ test('first run scans, reports ok and writes a signature-keyed cache', async () 
   assert.equal(result.appVersion, '3.11.216');
   assert.deepEqual(logs.map(([k]) => k), ['native-contract-ok']);
   const cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
-  const sig = [files.cli, files.ls, files.desktop, files.acp, files.exthost]
-    .map(f => sha256(f));
-  const sigJoined = (await Promise.all(sig)).join(':');
+  const sigJoined = (await Promise.all(['cli', 'desktop', 'acp', 'exthost']
+    .map(async key => `${key}=${await sha256(files[key])}`))).join(':');
   assert.equal(cache.signature, sigJoined);
-  assert.equal(Object.keys(cache.stat).length, 5, 'stat covers every artifact');
+  assert.equal(Object.keys(cache.stat).length, 4, 'stat covers every artifact');
   assert.deepEqual(result.missing, {});
   assert.equal(cache.status, 'ok');
+});
+
+test('a plist-only version change rescans and rekeys the cache', async () => {
+  const { extensionPath, cacheFile, files } = fakeApp({ version: '3.17.16' });
+  const first = await checkNativeContract({ extensionPath, cacheFile });
+  assert.equal(first.status, 'ok');
+  fs.writeFileSync(files.plist,
+    '<?xml version="1.0"?><plist><dict><key>CFBundleShortVersionString</key>\n<string>3.17.17</string></dict></plist>');
+  const result = await checkNativeContract({ extensionPath, cacheFile });
+  assert.equal(result.reused, false, 'unchanged artifact bytes must not reuse a cache from another app version');
+  assert.equal(result.appVersion, '3.17.17');
+  const cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  assert.equal(cache.appVersion, '3.17.17');
+});
+
+test('desktop support is a darwin plist version fence', () => {
+  assert.equal(MIN_DESKTOP_VERSION, '3.17.16');
+  assert.deepEqual(desktopSupport(fakeApp({ version: '3.17.15' }).files.appRoot, 'darwin'),
+    { status: 'unsupported-version', version: '3.17.15' });
+  for (const version of ['3.17.16', '3.18.0'])
+    assert.deepEqual(desktopSupport(fakeApp({ version }).files.appRoot, 'darwin'), { status: 'supported', version });
+  assert.deepEqual(desktopSupport(fakeApp({ version: 'dev' }).files.appRoot, 'darwin'), { status: 'unverifiable' });
+  assert.deepEqual(desktopSupport(undefined, 'darwin'), { status: 'unverifiable' });
+  assert.deepEqual(desktopSupport(fakeApp().files.appRoot, 'linux'), { status: 'unsupported-platform' });
 });
 
 test('a second run reuses the cache without rescanning or logging', async () => {
@@ -87,14 +119,14 @@ test('a second run reuses the cache without rescanning or logging', async () => 
 });
 
 test('a missing required marker reports drift with the artifact grouped', async () => {
-  const { extensionPath, cacheFile, files } = fakeApp({ lsMarkers: ALL_LS.filter(m => m !== 'cascade_model_config_data') });
+  const { extensionPath, cacheFile } = fakeApp({ desktopMarkers: ALL_DESKTOP.filter(m => m !== 'cascade_model_config_data') });
   const logs = [];
   const result = await checkNativeContract({ extensionPath, cacheFile, log: (k, v) => logs.push([k, v]) });
   assert.equal(result.status, 'drift');
-  assert.deepEqual(result.missing.ls, ['cascade_model_config_data']);
+  assert.deepEqual(result.missing.desktop, ['cascade_model_config_data']);
   assert.equal(logs.length, 1);
   assert.equal(logs[0][0], 'native-contract-drift');
-  assert.ok(logs[0][1].missing.ls.includes('cascade_model_config_data'));
+  assert.ok(logs[0][1].missing.desktop.includes('cascade_model_config_data'));
 });
 
 test('missing informational markers still pass but are recorded', async () => {
@@ -126,9 +158,9 @@ test('a corrupt cache file is treated as no cache and rescanned', async () => {
 });
 
 test('markers spanning the 4 MB chunk boundary are still found', async () => {
-  const { extensionPath, cacheFile, files } = fakeApp({ cliMarkers: [], lsMarkers: [], desktopMarkers: [] });
+  const { extensionPath, cacheFile, files } = fakeApp({ cliMarkers: [], desktopMarkers: [], acpMarkers: [], exthostMarkers: [] });
   const marker = Buffer.from('cascade_model_config_data');
-  const file = files.ls;
+  const file = files.desktop;
   // First half of the marker ends exactly at the 4 MB read boundary, second
   // half starts the next chunk: only the overlapping carry finds it whole.
   const filler = Buffer.alloc(4 * 1024 * 1024 - 10, 0x41);
@@ -179,10 +211,10 @@ test('an mtime-only change is reused by signature and the stat is restamped', as
 test('changed binary bytes force a rescan against the real markers', async () => {
   const { extensionPath, cacheFile, files } = fakeApp();
   await checkNativeContract({ extensionPath, cacheFile });
-  fs.writeFileSync(files.ls, Buffer.concat(ALL_LS.filter(m => m !== 'cascade_model_config_data').map(m => Buffer.from(m))));
+  fs.writeFileSync(files.desktop, Buffer.concat(ALL_DESKTOP.filter(m => m !== 'cascade_model_config_data').map(m => Buffer.from(m))));
   const result = await checkNativeContract({ extensionPath, cacheFile });
   assert.equal(result.status, 'drift');
-  assert.deepEqual(result.missing.ls, ['cascade_model_config_data']);
+  assert.deepEqual(result.missing.desktop, ['cascade_model_config_data']);
 });
 
 test('a legacy cache without a stat field still reuses on the signature', async () => {
@@ -204,9 +236,9 @@ test('each artifact is scanned exactly once for both marker tiers', async () => 
   try {
     const result = await checkNativeContract({ extensionPath, cacheFile });
     assert.equal(result.status, 'ok');
-    const paths = [files.cli, files.ls, files.desktop, files.acp, files.exthost];
-    // Two read streams per artifact (one hash pass + one marker scan) = 10
-    // total; an eleventh stream would mean a tier was split into a second scan.
+    const paths = [files.cli, files.desktop, files.acp, files.exthost];
+    // Two read streams per artifact (one hash pass + one marker scan) = 8
+    // total; a ninth stream would mean a tier was split into a second scan.
     for (const file of paths) assert.equal(scanned.filter(f => f === file).length, 2, file);
   } finally { fs.createReadStream = orig; }
 });
@@ -305,7 +337,7 @@ test('the devin subdir path resolves to the same app root', async () => {
   const { extensionPath } = fakeApp();
   const viaExt = artifacts(extensionPath);
   const viaDevin = artifacts(path.join(extensionPath, 'devin'));
-  for (const key of ['appRoot', 'cli', 'ls', 'desktop', 'acp', 'exthost', 'plist'])
+  for (const key of ['appRoot', 'cli', 'desktop', 'acp', 'exthost', 'plist'])
     assert.equal(viaDevin[key], viaExt[key], `${key} must resolve identically`);
 });
 
@@ -320,11 +352,11 @@ test('an unrecognised layout reports layout-unknown without writing a cache', as
   assert.equal(fs.existsSync(path.join(dir, 'native-contract.json')), false);
 });
 
-test('a missing Fast Context RPC on the LS binary reports drift', async () => {
-  const { extensionPath, cacheFile } = fakeApp({ lsMarkers: ALL_LS.filter(m => m !== 'GetUserJwt') });
+test('a missing Fast Context RPC on the ACP bundle reports drift', async () => {
+  const { extensionPath, cacheFile } = fakeApp({ acpMarkers: ALL_ACP.filter(m => m !== 'GetUserJwt') });
   const result = await checkNativeContract({ extensionPath, cacheFile });
   assert.equal(result.status, 'drift');
-  assert.deepEqual(result.missing.ls, ['GetUserJwt']);
+  assert.deepEqual(result.missing.acp, ['GetUserJwt']);
 });
 
 test('a fresh scan reports authStore in the result and the cache', async () => {
@@ -434,11 +466,4 @@ test('a probe:1 cache is never reused even when stat and signature match', async
   assert.notEqual(result.reused, true, 'an older probe version must force a real scan');
   const rewritten = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
   assert.equal(rewritten.probe, PROBE_VERSION);
-});
-
-test('a missing service namespace marker reports drift on ls', async () => {
-  const { extensionPath, cacheFile } = fakeApp({ lsMarkers: ALL_LS.filter(m => m !== 'exa.api_server_pb.ApiServerService') });
-  const result = await checkNativeContract({ extensionPath, cacheFile });
-  assert.equal(result.status, 'drift');
-  assert.ok(result.missing.ls.includes('exa.api_server_pb.ApiServerService'));
 });

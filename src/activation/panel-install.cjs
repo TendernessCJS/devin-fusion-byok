@@ -42,14 +42,13 @@ function createPanelHost({ vscode, context, config, configFile, root, log, outpu
     const readHealth = () => checkInjectionHealth({
       enabled: config().enabled !== false,
       backendStatus: runtime().backendStatus(),
-      bridgeState: runtime().status()?.state,
-      bridgeHook: runtime().status()?.httpHook,
       envValue: (() => { try { return vscode.workspace.getConfiguration('devin.acp').get('agentEnv')?.['devin-cli']?.WINDSURF_API_SERVER_URL ?? null; } catch { return null; } })(),
       expectedEnv: 'http://127.0.0.1:' + PORT,
       cliCache: cacheSync.report(),
       acpObserved: runtime().acpObservation().seq,
       acpOwnModels: runtime().acpObservation().ownModels,
       acpAttached: runtime().acpObservation().attached,
+      authStatus: runtime().authStatusObservation(),
       ownModels: (catalog().models || []).filter(model => isOwnUid(model.uid)).length,
       t,
     });

@@ -18,15 +18,19 @@ function fixture(t, initial = {}) {
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const root = path.join(directory, 'User/globalStorage/local.devin-fusion-byok'), extensionPath = path.join(directory, 'extension');
   fs.mkdirSync(root, { recursive: true }); fs.mkdirSync(extensionPath);
+  const appRoot = path.join(directory, 'Devin.app', 'Contents', 'Resources', 'app');
+  fs.mkdirSync(appRoot, { recursive: true });
+  fs.writeFileSync(path.join(appRoot, '..', '..', 'Info.plist'),
+    `<?xml version="1.0"?><plist><dict><key>CFBundleShortVersionString</key>\n<string>${initial.desktopVersion || '3.17.16'}</string></dict></plist>`);
   const configFile = path.join(root, 'config.json');
   if (!initial.legacyStorage) realRequire('./config/config.cjs').admitStorage(root);
   fs.writeFileSync(configFile, JSON.stringify({ enabled: true, providers: [{ id: 'cpa', name: 'CPA', models: [] }], ...initial.config }));
   const globals = { agentEnv: { 'devin-cli': { KEEP: 'user-value' } }, agentPreferences: { 'devin-cli': { model: 'native-max', effort: 'high' } }, ...initial.globals };
   const state = new Map(Object.entries(initial.state || {})), commands = new Map(), logs = [], notices = [], watchers = [], preferenceListeners = [];
-  const updates = [], bridges = [];
-  let disposed = 0, installed = 0, managerOptions, autoContinueOptions, warningResult;
+  const updates = [];
+  let authInstalled = 0, managerOptions, autoContinueOptions, warningResult;
   const cacheChecks = [], executed = [], authOptions = [], authRefreshes = [], watchdogs = [];
-  let authDisposed = 0, acpDisposed = 0, bridgeDisposeError = null;
+  let authDisposed = 0, acpDisposed = 0;
   const acpObservers = [];
   let authRefreshResult = { ok: true };
   const authHandle = {
@@ -53,7 +57,7 @@ function fixture(t, initial = {}) {
   const vscode = {
     // The assertions below check the zh-CN copy; pin the display language so
     // automatic language selection keeps choosing it.
-    env: { language: 'zh-cn' },
+    env: { language: 'zh-cn', appRoot },
     ConfigurationTarget: { Global: 1 },
     // Only the http section carries a proxy; every other section is the
     // devin.acp settings object the assertions inspect.
@@ -74,7 +78,6 @@ function fixture(t, initial = {}) {
   const identity = { service: 'devin-fusion-byok', version: '0.2.0', sourceId: 'expected', rootId: 'root' };
   const spawns = [];
   let fetchImpl = async () => new Response(JSON.stringify({ ...identity, draining: false }));
-  let injectionGate = null;
   let nativeRead = async () => ({ status: 'empty', models: [] });
   const pushes = [];
   let pushResult = { pushed: 0, reason: 'empty' };
@@ -122,7 +125,11 @@ function fixture(t, initial = {}) {
         get status() { return { attached: observer.attached, responses: observer.responses, last: observer.last }; },
         dispose() { acpDisposed += 1; } };
     } },
-    './runtime/host/auth-status.cjs': { installAuthStatusInjection: options => { authOptions.push(options); return authHandle; } },
+    './runtime/host/auth-status.cjs': { installAuthStatusInjection: options => {
+      authInstalled += 1; authOptions.push(options);
+      if (initial.authInstallError) throw new Error('fixture auth install failure');
+      return authHandle;
+    } },
     './runtime/host/backend-watchdog.cjs': { createBackendWatchdog: options => {
       const record = { options, started: 0, stopped: 0,
         start() { this.started += 1; }, stop() { this.stopped += 1; },
@@ -131,12 +138,6 @@ function fixture(t, initial = {}) {
     } },
     './runtime/source-identity.cjs': { runtimeIdentity: () => identity },
     './runtime/contract.cjs': { ...realRequire('./runtime/contract.cjs'), rootIdentity: () => identity },
-    './runtime/bridge.cjs': { createLsBridge: async (_port, options) => { bridges.push(options); return { port: 4567, close() {} }; } },
-    './runtime/host/ls-injection.cjs': { installLsInjection: async options => {
-      installed++; await options.createBridge(1234);
-      if (injectionGate) { const gate = injectionGate; injectionGate = null; await gate; }
-      return { status: { state: 'ready' }, dispose: async () => { disposed++; if (bridgeDisposeError) throw bridgeDisposeError; } };
-    } },
     './panel/manager.cjs': { ...realRequire('./panel/manager.cjs'), createManager: options => {
       managerOptions = options;
       return realRequire('./panel/manager.cjs').createManager(options);
@@ -198,13 +199,13 @@ function fixture(t, initial = {}) {
     }),
   };
   if (initial.remote) {
-    vscode.env = { language: 'zh-cn', remoteName: 'ssh-remote' };
+    vscode.env = { language: 'zh-cn', appRoot, remoteName: 'ssh-remote' };
     vscode.extensions.getExtension = () => undefined;
   }
   if (initial.cloud) {
     // A cloud window still resolves the local native API — the refusal must
     // come from the remote name, not from the extension lookup failing.
-    vscode.env = { language: 'zh-cn', remoteName: 'devin-cloud' };
+    vscode.env = { language: 'zh-cn', appRoot, remoteName: 'devin-cloud' };
   }
   // Tests that need authority/timeout ordering capture the long timers (the
   // replay budget is 15s of real time) instead of letting the 0ms collapse
@@ -224,9 +225,11 @@ function fixture(t, initial = {}) {
     if (handle?.captured === true) { handle.cancelled = true; return; }
     return clearTimeout(handle);
   };
+  const sandboxProcess = Object.assign(Object.create(process), { env: {} });
+  Object.defineProperty(sandboxProcess, 'platform', { value: 'darwin' });
   const loader = createSandboxLoader({ filename, overrides, globals: {
     // Lifecycle fixtures must not inherit the developer shell's proxy policy.
-    process: Object.assign(Object.create(process), { env: {} }),
+    process: sandboxProcess,
     AbortController, AbortSignal, setInterval, clearInterval, setTimeout: shimmedSetTimeout, clearTimeout: shimmedClearTimeout,
     fetch: (...args) => fetchImpl(...args),
     // The managed-settings gate keeps a real drain budget: under the zero-delay
@@ -244,7 +247,7 @@ function fixture(t, initial = {}) {
         if (gate) { gate.mark(); await gate.promise; }
         return value === undefined ? state.delete(key) : state.set(key, value); } } };
   t.after(async () => { await module.exports.deactivate(); context.subscriptions.forEach(value => value.dispose()); loader.assertStubsUsed('extension-lifecycle'); });
-  return { ...module.exports, context, root, configFile, globals, state, commands, logs, notices, watchers, updates, bridges,
+  return { ...module.exports, context, root, configFile, globals, state, commands, logs, notices, watchers, updates,
     preferenceListeners, managerOptions: () => managerOptions, spawns, autoContinueOptions: () => autoContinueOptions,
     setFetch: impl => { fetchImpl = impl; },
     setNativeRead: impl => { nativeRead = impl; },
@@ -252,7 +255,6 @@ function fixture(t, initial = {}) {
     setPushResult: value => { pushResult = value; },
     setMatrixUids: uids => { matrixUids = new vmSet(uids); },
     setCatalogModels: models => { extraCatalogModels = models; },
-    gateInjection: () => { let release; injectionGate = new Promise(resolve => { release = resolve; }); return release; },
     gateSettingsUpdate: key => makeGate(updateGates.settings, key),
     gateGlobalStateUpdate: key => makeGate(updateGates.state, key),
     setWarningResult: value => { warningResult = value; },
@@ -263,7 +265,6 @@ function fixture(t, initial = {}) {
     setAuthRefreshResult: value => { authRefreshResult = value; },
     acpDisposed: () => acpDisposed, acpObservers: () => acpObservers,
     setAcpObserverAttached: value => { acpObservers.at(-1).attached = value; },
-    setBridgeDisposeError: error => { bridgeDisposeError = error; },
     setHttp: patch => Object.assign(httpConfig, patch),
     settle: async (ticks = 20) => { for (let index = 0; index < ticks; index++) await next(); },
     captureLongTimers: () => { longTimerCapture = []; },
@@ -278,16 +279,40 @@ function fixture(t, initial = {}) {
     setUpstreamPushResult: value => { upstreamPushResult = value; },
     setProxyPushResult: value => { proxyPushResult = value; },
     setRemoteEnsure: fn => { remoteEnsure = fn; },
-    counts: () => ({ installed, disposed }) };
+    counts: () => ({ authInstalled, authDisposed }) };
 }
-test('normal window unload restores its LS hook without reverting shared CLI environment', async t => {
-  const f = fixture(t); await f.activate(f.context);
-  assert.equal(f.counts().installed, 1);
+test('normal window unload clears the ready sentinel without reverting shared CLI environment', async t => {
+  const f = fixture(t); const api = await f.activate(f.context);
+  assert.equal(api.status().state, 'ready');
+  assert.equal(f.counts().authInstalled, 1);
   await f.deactivate();
-  assert.equal(f.counts().disposed, 1);
+  assert.equal(api.status(), undefined);
+  assert.equal(f.counts().authDisposed, 1);
   assert.equal(f.globals.agentEnv['devin-cli'].WINDSURF_API_SERVER_URL, 'http://127.0.0.1:39842');
   assert.equal(f.globals.agentEnv['devin-cli'].KEEP, 'user-value');
   assert.ok(!f.logs.some(line => line.includes('error')));
+});
+test('activation uses a ready sentinel without any legacy injection surface', async t => {
+  const f = fixture(t);
+  const api = await f.activate(f.context);
+  assert.equal(api.status().state, 'ready');
+  assert.equal(f.authOptions().length, 1, 'the auth-status catalog channel still installs');
+  assert.ok(!f.logs.some(line => line.includes('ls-injection-unsupported')), 'no transitional retirement log remains');
+  assert.ok(f.logs.some(line => line.includes('"activated"')));
+  assert.ok(!f.notices.some(text => text.includes('操作失败')));
+});
+
+test('an unsupported desktop version stops before settings, commands, hooks or backend work', async t => {
+  const f = fixture(t, { desktopVersion: '3.17.15' });
+  const api = await f.activate(f.context);
+  assert.equal(api, undefined);
+  assert.deepEqual(f.updates, []);
+  assert.equal(f.commands.size, 0);
+  assert.equal(f.counts().authInstalled, 0);
+  assert.equal(f.authOptions().length, 0);
+  assert.equal(f.spawns.length, 0);
+  assert.ok(f.logs.some(line => line.includes('"desktop-support-unavailable"') && line.includes('"status":"unsupported-version"') && line.includes('"appVersion":"3.17.15"')));
+  assert.ok(f.notices.includes('Fusion BYOK 需要 macOS 和可验证的 Devin 桌面版 3.17.16 或更高版本。未改动设置。'));
 });
 function writeHostState(root, disabled) {
   const { DatabaseSync } = require('node:sqlite');
@@ -301,7 +326,7 @@ test('disabling in the extension manager restores owned env on unload, keeping t
   assert.equal(f.globals.agentEnv['devin-cli'].WINDSURF_API_SERVER_URL, 'http://127.0.0.1:39842');
   writeHostState(f.root, ['github.copilot-chat', 'Local.Devin-Fusion-BYOK']);
   await f.deactivate();
-  assert.equal(f.counts().disposed, 1);
+  assert.equal(f.counts().authDisposed, 1);
   assert.ok(!Object.hasOwn(f.globals.agentEnv['devin-cli'], 'WINDSURF_API_SERVER_URL'));
   assert.equal(f.globals.agentEnv['devin-cli'].KEEP, 'user-value');
   assert.notEqual(JSON.parse(fs.readFileSync(f.configFile, 'utf8')).enabled, false, 'the panel switch is not flipped');
@@ -321,7 +346,7 @@ test('explicit disable restores owned env and any own Fusion selection, preservi
   await f.commands.get('devinFusionByok.selectFusion')();
   f.globals.agentPreferences['devin-cli'].model = 'fusion-dfbyok-native-sidekick';
   await f.commands.get('devinFusionByok.disable')();
-  assert.equal(f.counts().disposed, 1);
+  assert.equal(f.counts().authDisposed, 1);
   assert.ok(!Object.hasOwn(f.globals.agentEnv['devin-cli'], 'WINDSURF_API_SERVER_URL'));
   assert.equal(f.globals.agentEnv['devin-cli'].KEEP, 'user-value');
   assert.equal(f.globals.agentPreferences['devin-cli'].model, 'native-max');
@@ -339,16 +364,16 @@ test('disable preserves subsequent user choices for native model and server URL'
 });
 test('another window disabling stops catalog injection immediately and releases the hook on file notification', async t => {
   const f = fixture(t); await f.activate(f.context);
-  assert.equal(f.bridges[0].getCatalog().models.length, 3);
+  assert.equal(f.authOptions()[0].getCatalog().models.length, 3);
   const config = JSON.parse(fs.readFileSync(f.configFile)); config.enabled = false; fs.writeFileSync(f.configFile, JSON.stringify(config));
-  assert.equal(f.bridges[0].getCatalog().models.length, 0);
+  assert.equal(f.authOptions()[0].getCatalog().models.length, 0);
   f.watchers[0](); await next();
-  assert.equal(f.counts().disposed, 1);
+  assert.equal(f.counts().authDisposed, 1);
 });
 test('refreshing models while disabled does not re-enable routing', async t => {
   const f = fixture(t, { config: { enabled: false } }); await f.activate(f.context);
   await f.commands.get('devinFusionByok.refreshModels')();
-  assert.equal(f.counts().installed, 0);
+  assert.equal(f.counts().authInstalled, 0);
   assert.deepEqual(f.updates, []);
   assert.equal(JSON.parse(fs.readFileSync(f.configFile)).enabled, false);
 });
@@ -530,11 +555,11 @@ test('re-enabling from the panel re-arms reconciliation after a disable', async 
   const { write, afterChange } = f.managerOptions();
   write({ ...JSON.parse(fs.readFileSync(f.configFile)), enabled: false });
   await afterChange('setEnabled');
-  assert.equal(f.counts().disposed, 1);
+  assert.equal(f.counts().authDisposed, 1);
   assert.equal(f.globals.agentPreferences['devin-cli'].model, 'native-max');
   write({ ...JSON.parse(fs.readFileSync(f.configFile)), enabled: true });
   await afterChange('setEnabled');
-  assert.equal(f.counts().installed, 2);
+  assert.equal(f.counts().authInstalled, 2);
   // Reconciliation is armed again: an official selection still stands, while an
   // emptied preference is filled from the memory it re-read.
   f.globals.agentPreferences['devin-cli'].model = 'fusion-official-claude';
@@ -581,7 +606,7 @@ test('a busy older runtime lets activation finish and upgrades in the background
     return new Response(JSON.stringify(newRuntimeHealth));
   });
   await f.activate(f.context);
-  assert.equal(f.counts().installed, 1, 'activation finishes the hook while the old runtime is busy');
+  assert.equal(f.counts().authInstalled, 1, 'activation finishes the hook while the old runtime is busy');
   assert.equal(f.logs.filter(line => line.includes('runtime-update-pending')).length, 1);
   assert.ok(f.logs.some(line => line.includes('runtime-update-pending') && line.includes('0.1.0')));
   assert.equal(f.spawns.length, 0);
@@ -600,10 +625,10 @@ test('unloading while the old runtime stays busy aborts the background upgrade',
     return new Response(JSON.stringify(oldRuntimeHealth(false)));
   });
   await f.activate(f.context);
-  assert.equal(f.counts().installed, 1);
+  assert.equal(f.counts().authInstalled, 1);
   await f.deactivate();
   await f.settle(30);
-  assert.equal(f.counts().disposed, 1);
+  assert.equal(f.counts().authDisposed, 1);
   assert.equal(f.spawns.length, 0);
   assert.equal(shutdowns, 0);
   assert.ok(!f.logs.some(line => line.includes('runtime-upgrade-error')));
@@ -612,7 +637,7 @@ test('a runtime owned by another storage root fails activation before any hook i
   const f = fixture(t);
   f.setFetch(async () => new Response(JSON.stringify({ ...oldRuntimeHealth(true), rootId: 'other-root' })));
   await f.activate(f.context);
-  assert.equal(f.counts().installed, 0);
+  assert.equal(f.counts().authInstalled, 0);
   assert.equal(f.spawns.length, 0);
   assert.ok(f.logs.some(line => line.includes('different_storage')));
 });
@@ -620,26 +645,26 @@ test('a cold-start failure still gates activation and installs no hook', async t
   const f = fixture(t);
   f.setFetch(async () => { throw new Error('Connection refused'); });
   await f.activate(f.context);
-  assert.equal(f.counts().installed, 0);
+  assert.equal(f.counts().authInstalled, 0);
   assert.equal(f.spawns.length, 1);
   assert.ok(f.logs.some(line => line.includes('startup_failed')));
 });
 test('another window re-enabling after a shared disable reinstalls the hook exactly once', async t => {
   const f = fixture(t);
   await f.activate(f.context);
-  assert.equal(f.counts().installed, 1);
+  assert.equal(f.counts().authInstalled, 1);
   const current = JSON.parse(fs.readFileSync(f.configFile));
   fs.writeFileSync(f.configFile, JSON.stringify({ ...current, enabled: false }));
   f.watchers[0]();
   await f.settle();
-  assert.equal(f.counts().disposed, 1);
+  assert.equal(f.counts().authDisposed, 1);
   fs.writeFileSync(f.configFile, JSON.stringify({ ...current, enabled: true }));
   f.watchers[0](); f.watchers[0](); f.watchers[0]();
   await f.settle(40);
-  assert.equal(f.counts().installed, 2);
+  assert.equal(f.counts().authInstalled, 2);
   f.watchers[0]();
   await f.settle();
-  assert.equal(f.counts().installed, 2);
+  assert.equal(f.counts().authInstalled, 2);
   assert.equal(f.spawns.length, 0);
 });
 test('a config notification after unload never resurrects the hook', async t => {
@@ -648,13 +673,13 @@ test('a config notification after unload never resurrects the hook', async t => 
   await f.deactivate();
   f.watchers[0]();
   await f.settle();
-  assert.equal(f.counts().installed, 1);
-  assert.equal(f.counts().disposed, 1);
+  assert.equal(f.counts().authInstalled, 1);
+  assert.equal(f.counts().authDisposed, 1);
 });
-test('native model observations from the bridge reach the panel and hide persists to shared config', async t => {
+test('native model observations from auth-status reach the panel and hide persists to shared config', async t => {
   const f = fixture(t);
   await f.activate(f.context);
-  f.bridges[0].onNativeModels([{ uid: 'swe-2-max', label: 'Official SWE', disabled: false },
+  f.authOptions()[0].onNativeModels([{ uid: 'swe-2-max', label: 'Official SWE', disabled: false },
     { uid: 'claude-x', label: 'Claude X', disabled: true }]);
   assert.deepEqual(JSON.parse(JSON.stringify(f.managerOptions().nativeModels())), [
     { uid: 'swe-2-max', label: 'Official SWE', disabled: false, isModelRouter: false, harnessUids: [] },
@@ -666,24 +691,7 @@ test('native model observations from the bridge reach the panel and hide persist
   assert.equal(sweMember.hidden, true);
 });
 
-test('unloading while LS injection is deferred disposes the late connection instead of resurrecting it', async t => {
-  const f = fixture(t);
-  const release = f.gateInjection();
-  const activation = f.activate(f.context);
-  await f.settle(40);
-  assert.equal(f.counts().installed, 1, 'injection started but has not resolved');
-  assert.equal(f.counts().disposed, 0);
-  await f.deactivate();
-  release();
-  await activation;
-  await f.settle(10);
-  assert.equal(f.counts().disposed, 1, 'the deferred connection is disposed, never assigned');
-  f.watchers[0]();
-  await f.settle();
-  assert.equal(f.counts().installed, 1, 'no resurrection after unload');
-});
-
-test('backend sync hydrates the actual extension manager without LS observations and replaces empty snapshots', async t => {
+test('backend sync hydrates the actual extension manager without prior host observations and replaces empty snapshots', async t => {
   const f = fixture(t);
   const record = { uid: 'swe-2-high', label: 'SWE-2 High', disabled: false, isModelRouter: false, harnessUids: ['swe-1p6'] };
   const official = { uid: 'fusion-lead-a-sidekick-swe-2-high', label: 'F', disabled: false, isModelRouter: true, harnessUids: ['fusion'],
@@ -743,7 +751,7 @@ test('activate() returns the detailed auto-continue status object', async t => {
   const remoteApi = await remote.activate(remote.context);
   assert.equal(remoteApi.autoContinue(), undefined, 'no native main means no auto-continue install');
 });
-test('a poorer backend sync never downgrades the richer bridge observation', async t => {
+test('a poorer backend sync never downgrades the richer auth-status observation', async t => {
   const uid = 'fusion-live-sidekick-swe-2-high';
   const rich = { uid, label: 'F', disabled: false, isModelRouter: true, harnessUids: ['fusion'],
     sidekickDimension: { order: 2, name: 'SWE-2 High', fastModeOrder: 0 },
@@ -753,12 +761,12 @@ test('a poorer backend sync never downgrades the richer bridge observation', asy
   f.setNativeRead(async () => ({ status: 'ready', models: [poor] }));
   await f.activate(f.context);
   await f.settle();
-  f.bridges.at(-1).onNativeModels([rich]);
+  f.authOptions().at(-1).onNativeModels([rich]);
   await f.settle();
   // The extension runs in a separate realm, so its objects never share a
   // prototype with the test's: compare serialized values.
   const find = () => JSON.parse(JSON.stringify(f.managerOptions().nativeModels().find(entry => entry.uid === uid) || null));
-  assert.deepEqual(find().sidekickDimension, rich.sidekickDimension, 'the bridge observation carried the dimensions');
+  assert.deepEqual(find().sidekickDimension, rich.sidekickDimension, 'the auth-status observation carried the dimensions');
   // The backend observes the CLI side of the same catalog, whose copy can lack
   // the Fusion family metadata. Letting it win would make every native Sidekick
   // unresolvable, so the mirrored combinations disappear and are then reported
@@ -806,10 +814,10 @@ test('the host pushes its richer observations to the backend once they grow', as
   assert.deepEqual(offered.map(entry => entry.uid), ['swe-2-high']);
   assert.equal(f.pushes().at(-1).root, f.root);
 
-  // A richer bridge observation must be offered again, and it is the union that
+  // A richer auth-status observation must be offered again, and it is the union that
   // travels: the backend only sees the CLI side of the catalog, so whatever the
   // native extension revealed has to come through here.
-  f.bridges.at(-1).onNativeModels([{ uid: 'swe-2-high', label: 'P', disabled: false, isModelRouter: false, harnessUids: ['swe-1p6'],
+  f.authOptions().at(-1).onNativeModels([{ uid: 'swe-2-high', label: 'P', disabled: false, isModelRouter: false, harnessUids: ['swe-1p6'],
     sidekickDimension: { order: 2, name: 'SWE-2 High', fastModeOrder: 0 } }]);
   assert.ok(await waitFor(() => f.pushes().length > first), 'a richer observation is offered too');
   const latest = JSON.parse(JSON.stringify(f.pushes().at(-1).models)).find(entry => entry.uid === 'swe-2-high');
@@ -831,7 +839,7 @@ test('a failing push is logged and never disturbs the activation flow', async t 
   f.setNativeRead(async () => ({ status: 'ready', models: [{ uid: 'swe-2-high', label: 'P', disabled: false, isModelRouter: false, harnessUids: ['swe-1p6'] }] }));
   await f.activate(f.context);
   assert.ok(await waitFor(() => f.logs.some(line => line.includes('native-push-skip'))), 'the skip is reported');
-  assert.equal(f.counts().installed, 1);
+  assert.equal(f.counts().authInstalled, 1);
   assert.ok(f.logs.every(line => !line.includes('"event":"error"')));
 });
 
@@ -858,34 +866,35 @@ test('a failed push does not consume the revision and the next refresh retries i
   assert.equal(f.pushes().length, failed + 1, 'a success settles the revision despite the echo mismatch');
 });
 
-test('catalog and allowedUids changes raise the revision and re-push', async t => {
+test('catalog changes raise the revision and re-push while allowlist echoes stay off the upload path', async t => {
   const f = fixture(t);
   const rich = [{ uid: 'swe-2-high', label: 'P', disabled: false, isModelRouter: false, harnessUids: ['swe-1p6'] }];
-  let allowed;
-  f.setNativeRead(async () => ({ status: 'ready', models: rich, allowedUids: allowed }));
+  let allowed, allowedMode;
+  f.setNativeRead(async () => ({ status: 'ready', models: rich, allowedUids: allowed, allowedMode }));
   f.setPushResult({ pushed: 1, count: 1 });
   await f.activate(f.context);
   assert.ok(await waitFor(() => f.pushes().length >= 1));
   await f.managerOptions().refreshNativeModels();
   await new Promise(resolve => setTimeout(resolve, 250));
   assert.equal(f.pushes().length, 1, 'an unchanged view after a success is not re-sent');
-  // A changed allowlist is part of the revision, not a silent resend.
-  allowed = ['swe-2-high'];
+  // The backend echo still reaches the local UI/cache view, but the model
+  // upload path neither carries it nor spends a model revision on it.
+  allowed = ['swe-2-high']; allowedMode = 'restricted';
   await f.managerOptions().refreshNativeModels();
-  assert.ok(await waitFor(() => f.pushes().length >= 2, 7000), 'an allowedUids change re-pushes');
-  assert.equal(f.pushes().at(-1).revision, 2);
-  // The payload crosses the sandbox realm, so compare serialized values.
-  assert.deepEqual(JSON.parse(JSON.stringify(f.pushes().at(-1).allowedUids)), ['swe-2-high']);
-  // A changed catalog bumps the revision again.
-  f.setNativeRead(async () => ({ status: 'ready', allowedUids: allowed,
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.equal(f.pushes().length, 1, 'an allowlist echo is not a model upload revision');
+  assert.equal(Object.hasOwn(f.pushes().at(-1), 'allowedUids'), false);
+  assert.equal(Object.hasOwn(f.pushes().at(-1), 'allowedMode'), false);
+  // A changed catalog still bumps the revision and re-pushes.
+  f.setNativeRead(async () => ({ status: 'ready', allowedUids: allowed, allowedMode,
     models: [...rich, { uid: 'swe-2-max', label: 'M', disabled: false, isModelRouter: false, harnessUids: ['swe-1p6'] }] }));
   await f.managerOptions().refreshNativeModels();
-  assert.ok(await waitFor(() => f.pushes().length >= 3, 7000), 'a catalog change re-pushes');
-  assert.equal(f.pushes().at(-1).revision, 3);
+  assert.ok(await waitFor(() => f.pushes().length >= 2, 7000), 'a catalog change re-pushes');
+  assert.equal(f.pushes().at(-1).revision, 2);
   assert.equal(f.pushes().at(-1).models.length, 2);
 });
 
-// The gate used to key off the local bridge observations while sending the
+// The gate used to key off the local auth-status observations while sending the
 // merged view. A first refresh that answered with nothing claimed the key, so
 // the immediately following meaningful refresh looked "unchanged" and the push
 // never happened — masked only by whichever timing happened to work.
@@ -915,71 +924,12 @@ test('our own uids are never part of a push payload', async t => {
   assert.ok(await waitFor(() => f.pushes().length >= 1));
   // The backend's reader rejects a catalog containing our uids, so offering them
   // would break every subsequent refresh of this host.
-  f.bridges.at(-1).onNativeModels([{ uid: 'dfbyok-own', label: 'own', disabled: false, isModelRouter: false, harnessUids: ['fusion'] }]);
+  f.authOptions().at(-1).onNativeModels([{ uid: 'dfbyok-own', label: 'own', disabled: false, isModelRouter: false, harnessUids: ['fusion'] }]);
   await f.managerOptions().refreshNativeModels();
   await new Promise(resolve => setTimeout(resolve, 250));
   for (const push of f.pushes()) {
     assert.ok(push.models.every(entry => !/^(?:fusion-)?dfbyok-/.test(entry.uid)), 'no own uid is ever offered');
   }
-});
-
-test('a bridge allowedUids update goes through the shared revision and push path', async t => {
-  const f = fixture(t);
-  const rich = [{ uid: 'swe-2-high', label: 'P', disabled: false, isModelRouter: false, harnessUids: ['swe-1p6'] }];
-  let backendAllowed;
-  f.setNativeRead(async () => ({ status: 'ready', models: rich, allowedUids: backendAllowed }));
-  f.setPushResult({ pushed: 1, count: 1 });
-  await f.activate(f.context);
-  assert.ok(await waitFor(() => f.pushes().length >= 1));
-  const baseline = f.pushes().length;
-  const baseRevision = f.pushes().at(-1).revision;
-
-  f.bridges.at(-1).onAllowedUids({ kind: 'restricted', uids: ['swe-2-max', 'swe-2-high'] });
-  assert.ok(await waitFor(() => f.pushes().length > baseline, 7000), 'the allowlist change schedules a push');
-  assert.equal(f.pushes().at(-1).revision, baseRevision + 1);
-  assert.deepEqual(JSON.parse(JSON.stringify(f.pushes().at(-1).allowedUids)), ['swe-2-high', 'swe-2-max']);
-
-  const settled = f.pushes().length;
-  const checks = f.cacheChecks().length;
-  f.bridges.at(-1).onAllowedUids({ kind: 'restricted', uids: ['swe-2-high', 'swe-2-max', 'swe-2-high'] });
-  await new Promise(resolve => setTimeout(resolve, 250));
-  assert.equal(f.pushes().length, settled, 'an identical set causes no extra push or revision');
-  assert.equal(f.cacheChecks().length, checks, 'and no fan-out at all');
-
-  f.bridges.at(-1).onAllowedUids({ kind: 'restricted', uids: [] });
-  f.bridges.at(-1).onAllowedUids({ kind: 'restricted', uids: ['dfbyok-own'] });
-  f.bridges.at(-1).onAllowedUids('not-an-array');
-  await new Promise(resolve => setTimeout(resolve, 250));
-  assert.equal(f.pushes().length, settled);
-  assert.equal(f.cacheChecks().length, checks);
-  assert.deepEqual([...f.managerOptions().nativeAllowedUids()].sort(), ['swe-2-high', 'swe-2-max']);
-
-  backendAllowed = ['swe-2-high', 'swe-2-max'];
-  await f.managerOptions().refreshNativeModels();
-  assert.deepEqual([...f.managerOptions().nativeAllowedUids()].sort(), ['swe-2-high', 'swe-2-max']);
-});
-
-test('the bridge allowedUids callback is inert once disabled or unloaded', async t => {
-  const f = fixture(t);
-  f.setNativeRead(async () => ({ status: 'ready', models: [{ uid: 'swe-2-high', label: 'P', disabled: false, isModelRouter: false, harnessUids: ['swe-1p6'] }] }));
-  await f.activate(f.context);
-  const bridge = f.bridges.at(-1);
-  f.managerOptions().write({ ...JSON.parse(fs.readFileSync(f.configFile)), enabled: false });
-  await f.managerOptions().afterChange('setEnabled');
-  bridge.onAllowedUids({ kind: 'restricted', uids: ['swe-2-high'] });
-  await new Promise(resolve => setTimeout(resolve, 250));
-  assert.equal(f.managerOptions().nativeAllowedUids().size, 0, 'a disabled plugin ignores the update');
-  assert.deepEqual(f.pushes(), []);
-
-  const g = fixture(t);
-  g.setNativeRead(async () => ({ status: 'ready', models: [{ uid: 'swe-2-high', label: 'P', disabled: false, isModelRouter: false, harnessUids: ['swe-1p6'] }] }));
-  await g.activate(g.context);
-  const unloaded = g.bridges.at(-1);
-  await g.deactivate();
-  unloaded.onAllowedUids({ kind: 'restricted', uids: ['swe-2-high'] });
-  await new Promise(resolve => setTimeout(resolve, 250));
-  assert.equal(g.managerOptions().nativeAllowedUids().size, 0, 'an unloaded plugin ignores the update');
-  assert.deepEqual(g.pushes(), []);
 });
 
 test('a disabled plugin never pushes', async t => {
@@ -995,9 +945,21 @@ test('activation wires the injection health snapshot into panel state', async t 
   const manager = realRequire('./panel/manager.cjs').createManager(f.managerOptions());
   const health = manager.state().health;
   assert.ok(health && Array.isArray(health.items), 'panel state carries the health snapshot');
-  assert.equal(health.items.length, 5, 'backend, bridge, env, cache and acp are always reported');
-  assert.equal(health.items.map(item => item.id).join(','), 'backend,bridge,env,cache,acp',
+  assert.equal(health.items.length, 5, 'backend, env, cache, acp and desktop catalog are always reported');
+  assert.equal(health.items.map(item => item.id).join(','), 'backend,env,cache,acp,authStatus',
     'the sandboxed manager crosses realms, so compare the id list as a string');
+});
+
+test('an auth install failure is reported as a bad desktop catalog while the backend stays healthy', async t => {
+  const f = fixture(t, { authInstallError: true });
+  await f.activate(f.context);
+  await f.settle();
+  const manager = realRequire('./panel/manager.cjs').createManager(f.managerOptions());
+  const health = manager.state().health;
+  assert.equal(health.items.find(item => item.id === 'backend').state, 'ok');
+  assert.equal(health.items.find(item => item.id === 'authStatus').state, 'bad');
+  assert.equal(health.ok, false);
+  assert.ok(f.logs.some(line => line.includes('auth-status-injection-unavailable')));
 });
 
 test('enable installs the auth hook with the event contract and no desktop refresh exists', async t => {
@@ -1133,7 +1095,7 @@ test('an unavailable first sync does not replay; authority arriving later fires 
   f.setNativeRead(async () => result);
   await f.activate(f.context);
   await f.settle();
-  assert.equal(f.counts().installed, 1, 'activation itself completed');
+  assert.equal(f.counts().authInstalled, 1, 'activation itself completed');
   assert.equal(f.authRefreshes(), 0, 'an unavailable first sync is not authoritative — no replay');
   result = { status: 'ready', models: [{ uid: 'swe-2-high', label: 'P', disabled: false, isModelRouter: false, harnessUids: [] }] };
   await f.managerOptions().refreshNativeModels();
@@ -1236,32 +1198,6 @@ test('external enabled=false through the watcher shares the same serialized disa
     'the watcher path runs the same disable-and-report flow as the command');
 });
 
-test('an LS bridge dispose failure still removes the auth and ACP wrappers', async t => {
-  const f = fixture(t);
-  await f.activate(f.context);
-  await f.settle();
-  f.setBridgeDisposeError(new Error('ls teardown boom'));
-  await assert.rejects(f.deactivate(), /ls teardown boom/);
-  assert.ok(f.authDisposed() >= 1, 'the auth hook is removed even though the bridge dispose threw');
-  assert.ok(f.acpDisposed() >= 1, 'the ACP wrapper is removed even though the bridge dispose threw');
-});
-
-test('a bridge dispose failure still restores owned settings before the error surfaces', async t => {
-  const f = fixture(t);
-  await f.activate(f.context);
-  await f.settle();
-  assert.equal(f.globals.agentEnv['devin-cli'].WINDSURF_API_SERVER_URL, 'http://127.0.0.1:39842', 'enable wrote the plugin URL');
-  f.setBridgeDisposeError(new Error('ls teardown boom'));
-  await f.commands.get('devinFusionByok.disable')();
-  assert.ok(!Object.hasOwn(f.globals.agentEnv['devin-cli'], 'WINDSURF_API_SERVER_URL'),
-    'the plugin URL is reverted even when the bridge dispose throws');
-  assert.equal(f.globals.agentEnv['devin-cli'].KEEP, 'user-value', 'user-owned values survive');
-  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, RECEIPT))).changes.length, 0,
-    'the receipt is fully discharged');
-  assert.ok(!f.notices.some(text => text.startsWith('Fusion BYOK 已停用，连接设置已恢复')),
-    'a teardown error must not be masked as a clean restore');
-});
-
 test('ensureEnabled waits out an in-flight disable before reinstalling', async t => {
   const f = fixture(t);
   await f.activate(f.context);
@@ -1358,7 +1294,7 @@ test('disable waits for an in-flight panel fusion choice and restore still wins'
   assert.equal(f.globals.agentPreferences['devin-cli'].effort, 'high');
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, RECEIPT))).changes.length, 0);
   assert.equal(JSON.parse(fs.readFileSync(f.configFile)).enabled, false);
-  assert.equal(f.counts().disposed, 1);
+  assert.equal(f.counts().authDisposed, 1);
   const receiptBefore = fs.readFileSync(path.join(f.root, RECEIPT), 'utf8');
   await assert.rejects(f.managerOptions().selectFusion('fusion-dfbyok-selected'),
     error => error?.code === 'cancelled');
@@ -1383,7 +1319,7 @@ test('disable waits for the enable-time preference write from the remembered com
   assert.equal(f.globals.agentPreferences['devin-cli'].model, undefined);
   assert.equal(f.globals.agentPreferences['devin-cli'].effort, 'high');
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, RECEIPT))).changes.length, 0);
-  assert.equal(f.counts().installed, 0, 'the superseded enable must not install a late hook');
+  assert.equal(f.counts().authInstalled, 0, 'the superseded enable must not install a late hook');
 });
 test('disable waits for a preference reconciliation write in flight', { timeout: 5000 }, async t => {
   const f = fixture(t, { config: { lastFusionSelection: 'fusion-dfbyok-selected' } });
@@ -1505,18 +1441,6 @@ test('a plain reload keeps the managed settings and only closes the write gate',
     'host-disable bookkeeping is reserved for an actual disable');
 });
 
-test('a host disable restores the managed settings even when the bridge teardown throws', async t => {
-  const f = fixture(t, { hostDisabled: true });
-  await f.activate(f.context); await f.settle();
-  assert.ok(Object.hasOwn(f.globals.agentEnv['devin-cli'], 'WINDSURF_API_SERVER_URL'));
-  f.setBridgeDisposeError(new Error('bridge gone'));
-  // The teardown failure surfaces from deactivate; the restore still ran.
-  await assert.rejects(f.deactivate(), /bridge gone/);
-  assert.equal(Object.hasOwn(f.globals.agentEnv['devin-cli'], 'WINDSURF_API_SERVER_URL'), false,
-    'the restore runs in a finally and survives the teardown failure');
-  assert.ok(f.logs.some(line => line.includes('host-disabled-settings-restored')));
-});
-
 test('a local window never installs the process-global remote wrappers', async t => {
   const f = fixture(t);
   await f.activate(f.context);
@@ -1524,7 +1448,7 @@ test('a local window never installs the process-global remote wrappers', async t
   assert.equal(f.remoteCalls().start, 0, 'a local window has no remote authority to tunnel');
   assert.equal(f.remoteCalls().ensure, 0);
   assert.equal(f.remoteCalls().probe, 1, 'the local window still proves the host can be patched');
-  assert.equal(f.counts().installed, 1, 'the local path still installs the LS bridge');
+  assert.equal(f.counts().authInstalled, 1, 'the local path completes activation');
   assert.ok(!f.logs.some(line => line.includes('remote-support-unavailable')));
 });
 
@@ -1535,7 +1459,7 @@ test('an initially-disabled local window still probes remote support without ins
   assert.equal(f.remoteCalls().start, 0, 'a local window never installs the process-global wrappers');
   assert.equal(f.remoteCalls().ensure, 0);
   assert.equal(f.remoteCalls().probe, 1, 'the read-only probe does not depend on the panel switch');
-  assert.equal(f.counts().installed, 0, 'the disabled plugin still installs no LS bridge');
+  assert.equal(f.counts().authInstalled, 0, 'the disabled plugin does not activate');
 });
 
 test('acp attachment reaches injection health and disappears after teardown without throwing', async t => {
@@ -1585,7 +1509,7 @@ test('a remote window without the native extension activates through the reverse
   assert.equal(f.remoteCalls().ensure, 1, 'the preflight probes the current window tunnel exactly once');
   assert.equal(api.status().state, 'ready');
   assert.deepEqual(api.status().tunnels, []);
-  assert.equal(f.counts().installed, 0, 'no LS bridge installs without the native extension');
+  assert.equal(f.counts().authInstalled, 0, 'the remote path uses no local auth hook');
   assert.ok(f.logs.some(line => line.includes('activated-remote')));
   await f.deactivate();
   assert.equal(f.remoteCalls().stop, 1, 'teardown stops the tunnel support');
@@ -1599,7 +1523,7 @@ test('a remote window without a working tunnel never writes managed settings at 
     'no loopback redirect is written when no remote path can be established');
   assert.equal(f.globals.agentEnv['devin-cli'].KEEP, 'user-value');
   assert.deepEqual(f.updates, [], 'the failure happens before any managed write, not write-then-restore');
-  assert.equal(f.counts().installed, 0, 'no LS bridge is installed');
+  assert.equal(f.counts().authInstalled, 0, 'no local auth hook is installed');
   assert.equal(f.spawns.length, 0, 'the backend is never started for an unsupported remote');
   assert.equal(f.remoteCalls().ensure, 0, 'no tunnel is even requested without capabilities');
   assert.ok(f.notices.some(text => text.includes('无法建立到本机连接服务的隧道')));
@@ -1610,7 +1534,7 @@ test('a devin-cloud window is refused before any write even when the native exte
   await f.activate(f.context);
   await f.settle();
   assert.deepEqual(f.updates, [], 'a cloud remote writes no managed settings');
-  assert.equal(f.counts().installed, 0, 'no LS bridge is installed');
+  assert.equal(f.counts().authInstalled, 0, 'no local auth hook is installed');
   assert.equal(f.spawns.length, 0, 'the backend is never started');
   assert.equal(f.remoteCalls().start, 0, 'remote support is not started for a cloud window');
   assert.ok(f.notices.some(text => text.includes('无法建立到本机连接服务的隧道')),
@@ -1653,7 +1577,7 @@ test('a failed tunnel preflight writes no managed settings and a later retry rec
   const api = await f.activate(f.context);
   await f.settle();
   assert.equal(f.remoteCalls().ensure, 1, 'the preflight probe ran');
-  assert.equal(f.counts().installed, 0);
+  assert.equal(f.counts().authInstalled, 0);
   assert.deepEqual(f.updates, [], 'a failed preflight never writes — there is nothing to restore');
   assert.equal(Object.hasOwn(f.globals.agentEnv['devin-cli'], 'WINDSURF_API_SERVER_URL'), false,
     'the loopback redirect is never written on a failed bootstrap');
@@ -1675,7 +1599,7 @@ test('a remote window with null capabilities after install writes nothing and sp
   await f.settle();
   assert.deepEqual(f.updates, [], 'no capability object means no managed writes at all');
   assert.equal(f.spawns.length, 0, 'the backend is never started');
-  assert.equal(f.counts().installed, 0);
+  assert.equal(f.counts().authInstalled, 0);
   assert.equal(f.remoteCalls().ensure, 0, 'the exec probe is never attempted');
   assert.ok(f.notices.some(text => text.includes('无法建立到本机连接服务的隧道')),
     'the refusal surfaces as the fixed remote-support notice');
@@ -1688,7 +1612,7 @@ test('an sshForward wrapper without tunnel capability is never usable', async t 
   assert.deepEqual(f.updates, [], 'a spawn-wrapper shape alone never opts into managed writes');
   assert.equal(f.remoteCalls().ensure, 0, 'the exec probe is not even attempted');
   assert.equal(f.spawns.length, 0, 'the backend is never started');
-  assert.equal(f.counts().installed, 0);
+  assert.equal(f.counts().authInstalled, 0);
 });
 
 test('a disable during the deferred tunnel preflight cancels without writes', async t => {

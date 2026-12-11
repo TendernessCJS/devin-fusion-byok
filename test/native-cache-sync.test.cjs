@@ -6,7 +6,7 @@ const path = require('node:path');
 const os = require('node:os');
 const vm = require('node:vm');
 const { createRequire } = require('node:module');
-const { collect } = require('../src/runtime/bridge.cjs');
+const { collect } = require('../src/runtime/forward.cjs');
 const { augmentCatalog, buildCatalog, collectNativeModels } = require('../src/catalog.cjs');
 const { parseFields, s, m, v } = require('../src/protocol/wire.cjs');
 const cat = (...parts) => Buffer.concat(parts.flat());
@@ -39,7 +39,7 @@ async function fixture(t, { seedCache = true } = {}) {
     module, exports: module.exports, __dirname: path.dirname(filename),
     process, Buffer, URL, AbortController, setTimeout, clearTimeout,
     require(name) {
-      if (name === './bridge.cjs') return {
+      if (name === './forward.cjs') return {
         collect,
         async forward(req, res, target, options) {
           const upstream = s(7, 'swe-2-medium');
@@ -113,7 +113,7 @@ test('an observation that only adds family metadata is still persisted', async t
     module, exports: module.exports, __dirname: path.dirname(filename),
     process, Buffer, URL, AbortController, setTimeout, clearTimeout,
     require(name) {
-      if (name === './bridge.cjs') return {
+      if (name === './forward.cjs') return {
         collect,
         async forward(req, res, target, options) {
           const upstream = cat(m(1, dimensioned));

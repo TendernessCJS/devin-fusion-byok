@@ -228,7 +228,7 @@ test('a GetCliTeamSettings payload that cannot be read reports instead of readin
 
 test('a cache the CLI refreshed mid-rewrite is left alone instead of clobbered', () => {
   // The CLI persists these files itself (it fetches the augmented catalog through
-  // the bridge), so our augmentation can be derived from bytes that are already
+  // backend forwarding), so our augmentation can be derived from bytes that are already
   // superseded when the rename lands. Overwriting a fresher payload would drop
   // whatever the CLI just stored, and the check reruns on every native sync.
   const dir = tmpdir();

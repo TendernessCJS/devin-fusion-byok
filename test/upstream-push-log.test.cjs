@@ -81,8 +81,6 @@ function fixture(t, options = {}) {
       ? args => new Promise((resolve, reject) => { resolvers.push({ args, resolve, reject }); })
       : async () => effective.current },
     '../runtime/host/proxy.cjs': { pushProxy: async () => ({ ok: true, ready: true }) },
-    '../runtime/host/ls-injection.cjs': { installLsInjection: async () => ({ dispose: async () => {} }) },
-    '../runtime/bridge.cjs': { createLsBridge: async () => ({ port: 4567, close() {} }) },
     '../runtime/host/acp-observer.cjs': { installAcpObserver: () => ({ dispose() {} }) },
     './backend-handshake.cjs': { ensureBackend: ({ onCompatibleRuntime }) => {
       onCompatibleRuntime?.({ version: 'test' });

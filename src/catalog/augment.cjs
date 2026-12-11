@@ -141,7 +141,7 @@ function augmentCatalog(data, { rpc, format = {}, catalog, onFusionStatus, onNat
     if (!shape.status) return augmentProtoList(data, catalog, shape.sorts, onFusionStatus, onNativeModels, shape.source, preserveUnemitted);
     const parsed = parseFields(data);
     const wrapped = parsed.filter(field => field.number === shape.field);
-    // `GetUserStatus` has two shapes. The bridge repeats back the
+    // `GetUserStatus` has two shapes. forward repeats back the
     // `GetUserStatusResponse` envelope, whose field 1 is a `user_status` message
     // carrying the model list at *its* field 33; the CLI persists the bare
     // `UserStatus` message instead, where field 1 is the `pro` boolean and the

@@ -1,14 +1,11 @@
 'use strict';
 const path = require('node:path');
 const { live, superseded } = require('./liveness.cjs');
-const { installLsInjection } = require('../runtime/host/ls-injection.cjs');
-const { createLsBridge } = require('../runtime/bridge.cjs');
 const { installAcpObserver } = require('../runtime/host/acp-observer.cjs');
 const { installAuthStatusInjection } = require('../runtime/host/auth-status.cjs');
 const { pushUpstream } = require('../runtime/host/upstream.cjs');
 const { pushProxy } = require('../runtime/host/proxy.cjs');
 const { readProxySettings } = require('./proxy-settings.cjs');
-const { recordUnknownCatalog } = require('../runtime/host/observations.cjs');
 const { resolveEffectiveOriginWhenAvailable } = require('./effective-origin.cjs');
 const { ensureBackend } = require('./backend-handshake.cjs');
 const { safeError, RuntimeError } = require('./errors.cjs');
@@ -131,7 +128,7 @@ async function pushConfiguredProxy({ root, vscode, log, state, signal, shouldCon
 function createRuntimeSession({ root, extensionPath, subscriptions, config, configFile, vscode, context, nativeMain, log, catalog, catalogSync, settingsOwner, selection, continuation, onPublish, env = process.env, t = translator() }) {
   const state = {
     activationDisposed: false, activationGeneration: 0, reconcileHalted: true,
-    connection: undefined, acpObserver: undefined, authStatus: undefined,
+    connection: undefined, acpObserver: undefined, authStatus: undefined, authStatusUnavailable: false,
     remoteSupport: undefined, nativeContract: undefined, runtimeWaitAbort: undefined,
     upstreamPushGeneration: 0, upstreamPushAbort: undefined, upstreamPushChain: undefined,
     upstreamPushedKey: undefined, upstreamSubscription: undefined,
@@ -155,6 +152,13 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
       const status = state.acpObserver?.status;
       return { seq: status?.responses ?? 0, ownModels: status?.last?.ownModels ?? 0, attached: status?.attached === true };
     } catch { return { seq: 0, ownModels: 0, attached: false }; }
+  };
+  const authStatusObservation = () => {
+    if (!isLive()) return 'pending';
+    if (vscode.env?.remoteName && !nativeMain) return 'unsupported';
+    if (state.authStatusUnavailable) return 'unavailable';
+    if (!state.authStatus) return 'pending';
+    try { return state.authStatus.shadowed?.() ? 'shadowed' : 'attached'; } catch { return 'shadowed'; }
   };
   const nativeContract = () => state.nativeContract || null;
   const publishPanel = () => { try { void Promise.resolve(onPublish?.()).catch(() => {}); } catch {} };
@@ -363,21 +367,13 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
         get status() { return { state: 'ready', tunnels: support.status?.() || [] }; },
         dispose() {},
       };
-      // No LS bridge and no auth-status hook run on this side, so the desktop
-      // catalog can never be observed here: say so instead of polling forever.
+      // No auth-status hook runs on this side, so the desktop catalog can never
+      // be observed here: say so instead of polling forever.
       catalogSync.markUnsupported();
       log('activated-remote', { tunnel: true });
       return;
     }
-    const injected = await installLsInjection({ nativeMainPath: path.resolve(native.extensionPath, native.packageJSON.main),
-      createBridge: (port, extra) => createLsBridge(port, { ...extra, getCatalog: catalog, log, onNativeModels: catalogSync.observeModels,
-        onAllowedUids: catalogSync.observeAllowed,
-        onUnknownCatalog: method => { log('catalog-rpc-unknown', { rpc: method }); recordUnknownCatalog(root, method); } }), log });
-    if (isSuperseded(generation) || state.activationDisposed) {
-      try { await injected.dispose(); } catch {}
-      return;
-    }
-    state.connection = injected;
+    state.connection = { status: Object.freeze({ state: 'ready' }), dispose() {} };
     // Backend is ready now: align its forward target with the effective
     // upstream origin, and keep it aligned on later setting changes. The
     // subscription is registered once per extension context, not per enable.
@@ -441,6 +437,7 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
       watchdog.start();
     }
     try {
+      state.authStatusUnavailable = false;
       state.authStatus?.dispose?.();
       // root is this session's proven storage path (it is logged as the
       // activation storage), so it is the primary source; the Uri shape is
@@ -457,6 +454,7 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
       // channel left is the output-channel event.
       if (state.authStatus?.shadowed?.()) log('auth-status-shadowed');
     } catch {
+      state.authStatusUnavailable = true;
       log('auth-status-injection-unavailable');
     }
     try { if (nativeMain) { state.acpObserver?.dispose?.(); state.acpObserver = installAcpObserver({ nativeMainPath: nativeMain, log }); } }
@@ -469,12 +467,14 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
     // 当信号会把 fusion 矩阵还没同步回来的半成品目录写进 picker 闸门。权威迟迟
     // 不到不能无限等——超时按 catalog-not-ready 放弃，本代不再回放。
     const replayHandle = state.authStatus;
+    const replayAbort = new AbortController();
     let authoritativeReady;
-    try { authoritativeReady = catalogSync.whenAuthoritative(); } catch { authoritativeReady = null; }
+    try { authoritativeReady = catalogSync.whenAuthoritative({ signal: replayAbort.signal }); } catch { authoritativeReady = null; }
     let replaySettled = false;
     const replayTimeout = setTimeout(() => {
       if (replaySettled) return;
       replaySettled = true;
+      replayAbort.abort();
       // A torn-down generation stays silent: the skip verdict describes an
       // activation that is still alive but never got an authoritative catalog.
       if (!replayHandle || !isLive() || isSuperseded(generation) || state.authStatus !== replayHandle) return;
@@ -503,7 +503,11 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
         }
       } catch {}
     };
-    if (authoritativeReady) void Promise.resolve(authoritativeReady).then(fire).catch(() => {});
+    if (authoritativeReady) void Promise.resolve(authoritativeReady).then(ready => {
+      if (ready !== false) return fire();
+      clearTimeout(replayTimeout);
+      replaySettled = true;
+    }).catch(() => {});
     log('activated', { nativeVersion: native.packageJSON.version, storage: root });
     // Post-activation drift probe: async and unobserved by the flow; the
     // result is surfaced through `state.nativeContract` for the panel.
@@ -511,7 +515,7 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
       extensionPath: native.extensionPath,
       cacheFile: path.join(root, 'native-contract.json'),
       log
-    }).then(result => { state.nativeContract = result; }).catch(() => {});
+    }).then(result => { if (!isLive() || isSuperseded(generation) || state.activationDisposed) return; state.nativeContract = result; publishPanel(); }).catch(() => {});
   }
 
   // Every disable path (panel switch, disable command, external enabled=false
@@ -524,8 +528,8 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
       updateConfig(configFile, current => { if (current.enabled === false) return false; current.enabled = false; return true; });
       const drained = await settingsOwner.drainWrites();
       if (!drained) log('managed-settings-drain-timeout');
-      // Owned settings restore must run even when the LS bridge dispose threw —
-      // a broken bridge can never orphan the user's environment values.
+      // Owned settings restore must run even when teardown throws — a broken
+      // connection can never orphan the user's environment values.
       try { await teardown(state, { continuation, catalogSync }); }
       finally { await settingsOwner.restore({ keepReceipt: drained === false }); }
       if (drained) vscode.window.showInformationMessage(t('notify.disabled'));
@@ -559,7 +563,7 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
 
   return { ensureEnabled, disable, deactivate, prepareHostSupport,
     isLive, isDisposed, isSuperseded, generation, isReconcileHalted,
-    status, backendStatus: backendStatusValue, acpObservation, nativeContract };
+    status, backendStatus: backendStatusValue, acpObservation, authStatusObservation, nativeContract };
 }
 
 module.exports = { createRuntimeSession };

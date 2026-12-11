@@ -36,16 +36,6 @@ const familyHistogram = entries => {
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 12));
 };
 const CATALOG = /^\/exa\.(?:language_server_pb\.LanguageServerService|api_server_pb\.ApiServerService|seat_management_pb\.SeatManagementService)\/(?:GetUserStatus|GetCliModelConfigs|GetCascadeModelConfigs)(?:ForSite)?$|^\/exa\.seat_management_pb\.SeatManagementService\/GetCliTeamSettings$/;
-// Catalog-like RPCs the whitelist does not know still forward untouched — but
-// each method name is reported once per bridge so an upgrade that adds a model
-// surface shows up in the persisted record instead of silently dropping BYOK.
-const RPC_PATH = /^\/exa\.[a-z_]+\.[A-Za-z]+Service\/[A-Za-z]+$/;
-const CATALOG_LIKE = /(?:Model|Models|ModelConfig|ModelConfigs|Catalog)/;
-// Reviewed catalog-like RPCs that forward untouched by decision, not by
-// omission: GetModelStatuses returns ModelStatusInfo badge hints
-// (UNSPECIFIED/INFO/WARNING + message), not an availability allowlist, so a
-// missing BYOK uid has no functional effect and nothing is reported.
-const KNOWN_UNCHANGED = new Set(['GetModelStatuses']);
 // Server-push RPCs (all long-lived pushes are Stream*/HandleStreaming*) sit
 // idle between events by design, so no body idle limit applies to them: the
 // response is piped straight through without buffering and a client close
@@ -55,11 +45,6 @@ const KNOWN_UNCHANGED = new Set(['GetModelStatuses']);
 // remains an explicit override for injected timeouts. connect/headers stay fast.
 const TEAM_SETTINGS_RPC = '/exa.seat_management_pb.SeatManagementService/GetCliTeamSettings';
 const STREAMING_RPC = /\/exa\.[a-z_]+\.[A-Za-z]+Service\/(?:Stream[A-Za-z]*|HandleStreaming[A-Za-z]*)$/;
-function cors(request) {
-  const origin = request.headers.origin;
-  return origin && /^(?:vscode-file:\/\/vscode-app|vscode-webview:\/\/[^/]+|https?:\/\/(?:[a-z0-9.-]+\.)?localhost(?::\d+)?)$/.test(origin)
-    ? { 'access-control-allow-origin': origin, 'access-control-allow-credentials': 'true', vary: 'Origin' } : {};
-}
 async function collect(stream, limit = 64 * 1024 * 1024) {
   const chunks = []; let length = 0;
   for await (const chunk of stream) { length += chunk.length; if (length > limit) throw new Error('Message too large'); chunks.push(chunk); }
@@ -195,11 +180,11 @@ function forward(request, response, target, { body, rpc = target.pathname, getCa
     upstream.on('close', () => { upstreamDone(); if (!upstream.complete) fail(); });
     if (!CATALOG.test(rpc) || upstream.statusCode !== 200 || !getCatalog) {
       if (allowedTarget) notifyAllowed(null);
-      response.writeHead(upstream.statusCode, { ...upstream.headers, ...cors(request) }); upstream.pipe(response); return;
+      response.writeHead(upstream.statusCode, { ...upstream.headers }); upstream.pipe(response); return;
     }
     try {
       const original = await collect(upstream); let outgoing = original;
-      const outgoingHeaders = { ...upstream.headers, ...cors(request) };
+      const outgoingHeaders = { ...upstream.headers };
       try {
         const format = wire.decode(original, upstream.headers);
         const observed = collectNativeModels(format.data, { rpc, format });
@@ -250,32 +235,4 @@ function forward(request, response, target, { body, rpc = target.pathname, getCa
   headersTimer = setTimeout(() => timedOut('headers'), limits.headers);
   if (body !== undefined) outbound.end(body); else request.pipe(outbound);
 }
-async function createLsBridge(originalPort, options) {
-  const onActivity = options?.onActivity;
-  const reported = new Set();
-  const server = http.createServer((request, response) => {
-    try { onActivity?.(); } catch {}
-    if (request.method === 'OPTIONS') {
-      response.writeHead(204, { ...cors(request), 'access-control-allow-methods': 'POST, GET, OPTIONS',
-        'access-control-allow-headers': request.headers['access-control-request-headers'] || 'content-type,x-codeium-csrf-token,connect-protocol-version', 'access-control-max-age': '600' });
-      response.end(); return;
-    }
-    // The renderer uses origin-form RPC paths. Never let an absolute URL turn
-    // this per-window LS bridge into a proxy for another host.
-    if (!request.url?.startsWith('/') || request.url.startsWith('//')) {
-      response.writeHead(400); response.end(); return;
-    }
-    const rpc = request.url.split('?')[0];
-    if (RPC_PATH.test(rpc) && !CATALOG.test(rpc)) {
-      const method = rpc.split('/').pop();
-      if (CATALOG_LIKE.test(method) && !KNOWN_UNCHANGED.has(method) && !reported.has(method)) {
-        reported.add(method);
-        try { options?.onUnknownCatalog?.(method); } catch {}
-      }
-    }
-    forward(request, response, new URL('http://127.0.0.1:' + originalPort + request.url), options);
-  });
-  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
-  return { port: server.address().port, close: () => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }) };
-}
-module.exports = { createLsBridge, forward, collect };
+module.exports = { forward, collect };

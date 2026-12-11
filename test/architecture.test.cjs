@@ -31,7 +31,7 @@ const BACKEND_FORBIDDEN_FILES = [
   'extension.cjs',
 ];
 const BACKEND_RUNTIME_ROOT = [
-  'backend.cjs', 'backend-control.cjs', 'bridge.cjs', 'contract.cjs',
+  'backend.cjs', 'backend-control.cjs', 'forward.cjs', 'contract.cjs',
   'native-cache.cjs', 'port.cjs', 'source-identity.cjs', 'upstream-origin.cjs',
   'upstream-proxy.cjs',
 ];

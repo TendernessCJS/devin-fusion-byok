@@ -1,6 +1,6 @@
 'use strict';
 const crypto = require('node:crypto');
-const { collect } = require('./bridge.cjs');
+const { collect } = require('./forward.cjs');
 const { compileProxyPolicy } = require('../network/proxy-policy.cjs');
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
@@ -8,7 +8,7 @@ const MAX_UPSTREAM_BODY_BYTES = 4 * 1024;
 const MAX_PROXY_BODY_BYTES = 64 * 1024;
 
 function createRuntimeControl({ identity, instanceId, controlToken, managementProtocol, nativeModelsProtocol, nativeModelsIngest, monitorProtocol,
-  getActiveRequests, getDraining, setDraining, monitor, getNativeModels, getAllowedUids, getAllowedMode, ingest, onAllowedUids, close,
+  getActiveRequests, getDraining, setDraining, monitor, getNativeModels, getAllowedUids, getAllowedMode, ingest, close,
   upstreamProtocol, resolveUpstream, setUpstream,
   proxyProtocol = 0, getProxyReady, setProxyPolicy, runtimeInfo }) {
   const authorized = request => {
@@ -52,16 +52,8 @@ function createRuntimeControl({ identity, instanceId, controlToken, managementPr
         if (payload?.revision !== undefined && !(Number.isSafeInteger(payload.revision) && payload.revision >= 0)) {
           throw new Error('invalid');
         }
-        // The mode is validated before ingest so a malformed payload cannot
-        // modify state on its way to a 400.
-        const allowedMode = payload?.allowedMode === undefined ? 'restricted' : payload.allowedMode;
-        if (allowedMode !== 'restricted' && allowedMode !== 'unrestricted') throw new Error('invalid');
-        if (allowedMode === 'unrestricted' && Array.isArray(payload?.allowedUids) && payload.allowedUids.length) throw new Error('invalid');
+        if (Object.hasOwn(payload || {}, 'allowedMode') || Object.hasOwn(payload || {}, 'allowedUids')) throw new Error('invalid');
         const result = ingest(payload?.models);
-        if (result) {
-          if (allowedMode === 'unrestricted') onAllowedUids({ kind: 'unrestricted' });
-          else if (Array.isArray(payload?.allowedUids)) onAllowedUids({ kind: 'restricted', uids: payload.allowedUids });
-        }
         if (!result) throw new Error('invalid');
         response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
         response.end(JSON.stringify({ instanceId, ...result,

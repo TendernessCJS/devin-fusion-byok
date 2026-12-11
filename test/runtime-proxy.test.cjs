@@ -138,7 +138,7 @@ test('an in-flight request keeps its compiled policy; new requests get the new s
   // control push must never retarget a request already in flight.
   const vm = require('node:vm');
   const { createRequire } = require('node:module');
-  const { collect } = require('../src/runtime/bridge.cjs');
+  const { collect } = require('../src/runtime/forward.cjs');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fusion-proxy-snapshot-'));
   fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ providers: [] }));
   const seen = [];
@@ -150,7 +150,7 @@ test('an in-flight request keeps its compiled policy; new requests get the new s
     module, exports: module.exports, __dirname: path.dirname(filename),
     process, Buffer, URL, AbortController, setTimeout, clearTimeout,
     require(name) {
-      if (name === './bridge.cjs') return {
+      if (name === './forward.cjs') return {
         collect,
         async forward(req, res, target, options) {
           seen.push(options?.proxy ?? null);
@@ -215,7 +215,7 @@ test('readProxySettings falls back to environment and reports the source', () =>
   for (const host of ['localhost', '127.0.0.1', '::1']) assert.ok(cleared.config.noProxy.includes(host));
 });
 
-// ── end-to-end: backend → real bridge.forward → real CONNECT → TLS upstream ──
+// ── end-to-end: backend → real forward → real CONNECT → TLS upstream ──
 
 const vm = require('node:vm');
 const { createRequire } = require('node:module');
@@ -263,13 +263,13 @@ async function connectProxy(t, { auth } = {}) {
 
 function vmBackend() {
   // Wrap ONLY createForwardAgent so the fixture CA is trusted — real
-  // bridge.forward, real CONNECT, real strict TLS everywhere else.
-  const bridgeFilename = path.resolve(__dirname, '../src/runtime/bridge.cjs');
-  const bridgeRequire = createRequire(bridgeFilename);
-  const bridgeModule = { exports: {} };
-  vm.runInNewContext(fs.readFileSync(bridgeFilename, 'utf8'), {
-    module: bridgeModule, exports: bridgeModule.exports,
-    __dirname: path.dirname(bridgeFilename),
+  // forward, real CONNECT, real strict TLS everywhere else.
+  const forwardFilename = path.resolve(__dirname, '../src/runtime/forward.cjs');
+  const forwardRequire = createRequire(forwardFilename);
+  const forwardModule = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(forwardFilename, 'utf8'), {
+    module: forwardModule, exports: forwardModule.exports,
+    __dirname: path.dirname(forwardFilename),
     process, Buffer, URL, URLSearchParams, AbortController, AbortSignal,
     setTimeout, clearTimeout, setInterval, clearInterval, setImmediate,
     queueMicrotask, console, TextDecoder, TextEncoder,
@@ -278,9 +278,9 @@ function vmBackend() {
         createForwardAgent: (target, policy, options) =>
           createForwardAgent(target, policy, { ...options, secureOptions: { ca: tlsTest.cert } }),
       };
-      return bridgeRequire(name);
+      return forwardRequire(name);
     },
-  }, { filename: bridgeFilename });
+  }, { filename: forwardFilename });
   const backendFilename = path.resolve(__dirname, '../src/runtime/backend.cjs');
   const backendRequire = createRequire(backendFilename);
   const backendModule = { exports: {} };
@@ -291,7 +291,7 @@ function vmBackend() {
     setTimeout, clearTimeout, setInterval, clearInterval, setImmediate,
     queueMicrotask, console, TextDecoder, TextEncoder,
     require(name) {
-      if (name === './bridge.cjs') return bridgeModule.exports;
+      if (name === './forward.cjs') return forwardModule.exports;
       return backendRequire(name);
     },
   }, { filename: backendFilename });

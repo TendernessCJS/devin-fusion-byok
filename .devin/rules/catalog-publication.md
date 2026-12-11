@@ -12,7 +12,7 @@ description: "改原生 auth-status 目录写入、GetModelStatuses，或怀疑�
 - **写入面**：新 agent 窗口 picker 把 configOptions 与 `userStatus.cascadeModelConfigData` 按 UID 求交；
   交集缺失条目进 `catalogMisses` 被丢弃。`windsurfAuth.setAuthStatus` 的
   `userStatusProtoBinaryBase64` 是裸 `UserStatus`（模型列表在 f33），`auth-status.cjs` 在该调用处原地改写，
-  与 CLI 缓存改写共用 `augmentCatalog`（LS 桥看到的则是 f1→f33 信封，`collectNativeModels` 同判别读两形）。
+  与 CLI 缓存改写共用 `augmentCatalog`（backend 的 forward 看到的则是 f1→f33 信封，`collectNativeModels` 同判别读两形）。
 - **该拦截点现在只有三个职责**：重写 stored userStatus 供 picker 使用、`collect`+`onNativeModels` 观测原生
   条目回喂目录同步、反向观测本扩展条目（`isOwnUid` 计数进 `status`）。重写产物必须经 `verify` 证明
   emit 真的在字节里（每条目标 uid 命中其 raw 条目、隐藏 uid 不存活）；无法验证时**原样透传**，
@@ -22,7 +22,7 @@ description: "改原生 auth-status 目录写入、GetModelStatuses，或怀疑�
 
 调用点是 Agent Window 会话面板（`out/vs/sessions/sessions.desktop.main.js`，60s 节流）；
 `ModelStatusInfo.status` 只有 UNSPECIFIED/INFO/WARNING 三态 + message——**是提示徽标不是可用性白名单**。
-因此桥**不改写响应**（已列入 `KNOWN_UNCHANGED`，不报未知目录 RPC）、缺我方 uid 无功能影响。
+因此 forward **不改写响应**（它不在 `CATALOG` 正则内）；缺我方 uid 无功能影响。
 若哪天出现 `MODEL_STATUS_UNAVAILABLE` 之类的第四态，先取证再决定是否合成条目。
 
 ## ACP `configOptions` 只在会话建立时读取（2026-11-02 实测）

@@ -52,15 +52,12 @@ test('the newer catalogSync instance keeps refreshing while the dead one stays i
 });
 
 // Two real createRuntimeSession instances from the same sandboxed module:
-// session A parks inside a deferred LS injection, deactivate() runs, then the
-// stale handle resolves — it must be disposed without ever becoming a
-// connection, while session B's own injection completes untouched. Only
-// module boundaries are stubbed; sessions run the real enable()/teardown.
-test('a superseded session disposes its late injection without touching the live one', async t => {
-  let injectionCalls = 0, authInstalls = 0, acpInstalls = 0, catalogStarts = 0, pushes = 0;
-  let release, handleB;
-  const deferred = new Promise(resolve => { release = resolve; });
-  const disposed = { a: 0, b: 0 };
+// the legacy injection race is gone with the retired surface. Enabling now
+// publishes only a ready sentinel, and disposing one sibling must not touch
+// the other. No legacy injection or bridge stub exists here: if enable.js still
+// required either module, the sandbox loader would fail closed.
+test('sibling sessions use independent ready sentinels and disposal stays scoped', async t => {
+  let authInstalls = 0, acpInstalls = 0, catalogStarts = 0, pushes = 0;
   const loader = createSandboxLoader({
     filename: path.resolve(__dirname, '../src/activation/enable.cjs'),
     overrides: {
@@ -68,13 +65,6 @@ test('a superseded session disposes its late injection without touching the live
         onCompatibleRuntime?.({ version: 'test' });
         return Promise.resolve();
       } },
-      '../runtime/host/ls-injection.cjs': { installLsInjection: () => {
-        injectionCalls += 1;
-        if (injectionCalls === 1) return deferred;
-        handleB = { status: { state: 'ready' }, dispose: async () => { disposed.b += 1; } };
-        return Promise.resolve(handleB);
-      } },
-      '../runtime/bridge.cjs': { createLsBridge: async () => ({ port: 4567, close() {} }) },
       '../runtime/host/acp-observer.cjs': { installAcpObserver: () => { acpInstalls += 1; return { dispose() {} }; } },
       '../runtime/host/auth-status.cjs': { installAuthStatusInjection: () => { authInstalls += 1; return { dispose() {} }; } },
       '../runtime/host/upstream.cjs': { pushUpstream: async () => { pushes += 1; return { ok: true }; } },
@@ -95,8 +85,7 @@ test('a superseded session disposes its late injection without touching the live
     markUnsupported: () => {}, start: () => { catalogStarts += 1; }, stop: () => {},
     diagnostics: () => ({}),
   });
-  const published = { a: 0, b: 0 };
-  const make = publishSlot => loader.module.exports.createRuntimeSession({
+  const make = () => loader.module.exports.createRuntimeSession({
     root: '/nonexistent', extensionPath: '/ext', subscriptions: [],
     config: () => ({}), configFile: '/nonexistent/config.json',
     vscode, context: { subscriptions: [] }, nativeMain: '/native/main.js', log: () => {},
@@ -107,33 +96,21 @@ test('a superseded session disposes its late injection without touching the live
     selection: { saveFusionChoice: async () => {}, reconcilePreference: async () => {}, reconcileSelection: async () => {} },
     continuation: { start: () => {}, suspend: () => {}, resetAutoContinue: () => {}, cancelAutoContinueSession: () => {},
       dispose: () => {}, autoContinueStatus: () => 'unavailable', goalController: () => undefined },
-    onPublish: () => { published[publishSlot] += 1; return Promise.resolve(); } });
-  const a = make('a'), b = make('b');
+    onPublish: () => Promise.resolve() });
+  const a = make(), b = make();
   t.after(async () => { await b.deactivate(); });
   t.after(async () => { await a.deactivate(); });
-  const enablingA = a.ensureEnabled();
-  const deadline = Date.now() + 5000;
-  while (injectionCalls === 0) {
-    if (Date.now() > deadline) throw new Error('session A never reached the injection await');
-    await new Promise(resolve => setImmediate(resolve));
-  }
-  await a.deactivate();
+  await a.ensureEnabled();
   await b.ensureEnabled();
-  assert.strictEqual(b.status(), handleB.status, 'session B is live with its own injection handle');
-  const publishedA = published.a, publishedB = published.b;
-  const handleA = { status: { state: 'ready' }, dispose: async () => { disposed.a += 1; } };
-  release(handleA);
-  await enablingA;
-  assert.equal(disposed.a, 1, 'the stale injection handle is disposed');
-  assert.equal(a.status(), undefined, 'a superseded session never surfaces a connection');
-  assert.equal(disposed.b, 0, 'the live session keeps its handle');
-  assert.equal(published.a, publishedA, 'the stale session publishes nothing after dispose');
-  assert.equal(published.b, publishedB, "session A's late tail triggers no publish on B either");
-  assert.strictEqual(b.status(), handleB.status);
-  assert.equal(authInstalls, 1, 'only session B installed the auth hook');
-  assert.equal(acpInstalls, 1, 'only session B installed the ACP observer');
-  assert.equal(catalogStarts, 1, 'only session B started the catalog sync');
-  assert.equal(pushes, 1, 'only session B pushed the upstream');
+  assert.equal(a.status().state, 'ready');
+  assert.equal(b.status().state, 'ready');
+  await a.deactivate();
+  assert.equal(a.status(), undefined, 'the disposed sibling clears only its own sentinel');
+  assert.equal(b.status().state, 'ready', 'the live sibling remains ready');
+  assert.equal(authInstalls, 2);
+  assert.equal(acpInstalls, 2);
+  assert.equal(catalogStarts, 2);
+  assert.equal(pushes, 2);
 });
 
 test('a runtime session exposes only queries and returns copies', () => {

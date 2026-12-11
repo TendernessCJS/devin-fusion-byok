@@ -10,11 +10,11 @@ const { translator } = require('../../i18n/index.cjs');
 // nothing that changes between identical calls. The display language is an
 // input too (`t`): label and hint are panel copy; context-diagnostics keeps
 // only id and state, so its file never depends on the language.
-function checkInjectionHealth({ enabled = true, backendStatus, bridgeState, bridgeHook, envValue, expectedEnv, cliCache, acpObserved = 0, acpOwnModels = 0, acpAttached = false, ownModels = 0, t = translator() } = {}) {
+function checkInjectionHealth({ enabled = true, backendStatus, envValue, expectedEnv, cliCache, acpObserved = 0, acpOwnModels = 0, acpAttached = false, ownModels = 0, authStatus, t = translator() } = {}) {
   const items = [];
   const label = id => t('health.' + id);
   if (enabled === false) {
-    for (const id of ['backend', 'bridge', 'env', 'cache', 'acp']) {
+    for (const id of ['backend', 'env', 'cache', 'acp', ...(authStatus === undefined ? [] : ['authStatus'])]) {
       items.push({ id, label: label(id), state: 'unknown', hint: t('health.disabled') });
     }
     return { ok: true, items };
@@ -23,13 +23,6 @@ function checkInjectionHealth({ enabled = true, backendStatus, bridgeState, brid
     : (backendStatus === 'starting' || backendStatus === undefined) ? 'unknown' : 'bad';
   items.push({ id: 'backend', label: label('backend'), state: backendState,
     hint: t('health.backend.hint') });
-  // A shadowed http hook outranks the raw bridge state: the setPort path still
-  // works, but the heartbeat fallback is deaf, so even 'ready' is degraded.
-  const bridgeStatus = bridgeHook === 'shadowed' ? 'bad'
-    : bridgeState === 'ready' ? 'ok'
-    : (bridgeState === undefined || bridgeState === 'waiting' || bridgeState === 'connecting') ? 'unknown' : 'bad';
-  items.push({ id: 'bridge', label: label('bridge'), state: bridgeStatus,
-    hint: bridgeStatus === 'bad' && bridgeHook === 'shadowed' ? t('health.bridge.shadowed') : t('health.bridge.hint') });
   const envState = envValue === expectedEnv && typeof envValue === 'string' && typeof expectedEnv === 'string' ? 'ok' : 'bad';
   items.push({ id: 'env', label: label('env'), state: envState,
     hint: t('health.env.hint') });
@@ -59,6 +52,10 @@ function checkInjectionHealth({ enabled = true, backendStatus, bridgeState, brid
     : acpState === 'unknown' && ownModels > 0 ? t('health.acp.pending')
     : t('health.acp.hint');
   items.push({ id: 'acp', label: label('acp'), state: acpState, hint: acpHint, ...(acpAction ? { action: acpAction } : {}) });
+  if (authStatus !== undefined) {
+    const state = authStatus === 'shadowed' || authStatus === 'unavailable' ? 'bad' : 'unknown';
+    items.push({ id: 'authStatus', label: label('authStatus'), state, hint: t('health.authStatus.' + authStatus) });
+  }
   return { ok: items.every(item => item.state !== 'bad'), items };
 }
 

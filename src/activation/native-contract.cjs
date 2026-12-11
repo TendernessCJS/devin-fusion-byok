@@ -10,15 +10,6 @@ const { credentialPath } = require('../fast-context/auth.cjs');
 
 const REQUIRED = {
   cli: ['GetCliModelConfigs', 'GetUserStatus', 'GetCliTeamSettings'],
-  // GetUserJwt / GetWebSearchResults back the external Fast Context MCP: the
-  // hardcoded field numbers in src/fast-context/web.cjs fail loudly when the
-  // names go, but we want to know before that failure reaches users.
-  // The three service names are the namespaces the bridge's CATALOG regex
-  // (src/runtime/bridge.cjs) matches against: a rename silently un-intercepts
-  // the catalog RPCs, and the bridge's unknown-RPC report ignores any method
-  // lacking "Model" — so the drift must be caught here.
-  ls: ['exa.language_server_pb.LanguageServerService', 'exa.api_server_pb.ApiServerService',
-    'exa.seat_management_pb.SeatManagementService', 'cascade_model_config_data', 'GetUserJwt', 'GetWebSearchResults'],
   // userStatusProtoBinaryBase64 is the auth-status field written by the
   // injection; its validation lives in the desktop bundle, and a rename would
   // silently disable that write without touching any server-visible behavior.
@@ -27,20 +18,23 @@ const REQUIRED = {
   // hooks key on, the _meta keys we emit, and the local connector's
   // transport-down status. `reconnectingMaxDelay` is REQUIRED, not
   // informational: isTerminalStatus drives crash cleanup, so a rename would
-  // silently blind us to local agent death.
+  // silently blind us to local agent death. GetUserJwt / GetWebSearchResults
+  // back the external Fast Context MCP: the hardcoded field numbers in
+  // src/fast-context/web.cjs fail loudly when the names go, but we want to know
+  // before that failure reaches users. Both markers ship in this bundle.
   acp: ['state_update', 'plan_update', 'available_commands_update', 'config_option_update',
     'session/set_config_option', 'cognition.ai/subagent_context', 'cognition.ai/clientMessageId',
-    'cognition.ai/isOptimistic', 'reconnectingMaxDelay'],
+    'cognition.ai/isOptimistic', 'reconnectingMaxDelay', 'GetUserJwt', 'GetWebSearchResults'],
   // The extension host owns the hidden API surface this extension depends on.
   // setChildLanguageServerInfo was removed in 3.16.11 and the extension no
   // longer keeps a guarded branch for it, so it is deliberately absent from
-  // every marker table.
-  exthost: ['windsurfLanguageServer', 'setPort', 'windsurfAuth', 'setAuthStatus',
+  // every marker table. Devin 3.17.16 likewise removed the legacy
+  // windsurfLanguageServer/setPort surface; it is no longer probed at all.
+  exthost: ['windsurfAuth', 'setAuthStatus',
     'windsurfAcp', 'registerConnection', 'updateConnection', 'getRemoteExecServer']
 };
 const INFORMATIONAL = {
   cli: ['model_configs_v7', 'max_turn_requests', 'end_turn', 'refusal', 'assignment_jwt'],
-  ls: ['GetUserStatus', 'GetCliModelConfigsForSite', 'GetCascadeModelConfigsForSite', 'GetCommandModelConfigsForSite', 'assignment_jwt', 'GetModelStatuses'],
   // 3.16.11 removed the standalone chat bundle; every cognition.ai/* _meta key
   // now hits exactly once in the ACP client bundle. The desktop zod schema and
   // the webapp host's content-hashed chunks are unstable paths, so anchor here.
@@ -54,16 +48,11 @@ const INFORMATIONAL = {
 const CHUNK = 4 * 1024 * 1024;
 const OVERLAP = 64;
 const SIZE_CAP = 400 * 1024 * 1024;
-// Bump whenever the marker tables or probe semantics change: cached verdicts
-// are keyed on probe, otherwise an old 'ok' would be reused forever and new
-// markers would never be scanned. The 3.16.11 review added the exthost
-// artifact and desktop's userStatusProtoBinaryBase64 marker, 11; removing the
-// dead refreshUserStatus informational marker made it 12; anchoring the app
-// layout on the Contents/Resources/app structure instead of a bundle file
-// made it 13.
-const PROBE_VERSION = 13;
+// Bump when markers or cache semantics change.
+const PROBE_VERSION = 16;
+const MIN_DESKTOP_VERSION = '3.17.16';
 
-const ARTIFACT_KEYS = ['cli', 'ls', 'desktop', 'acp', 'exthost'];
+const ARTIFACT_KEYS = ['cli', 'desktop', 'acp', 'exthost'];
 const DESKTOP_BUNDLE = path.join('out', 'vs', 'workbench', 'workbench.desktop.main.js');
 
 // The extension path we are handed is the *windsurf extension dir*, not the
@@ -86,12 +75,11 @@ function findAppRoot(extensionPath) {
 
 function artifacts(extensionPath) {
   const appRoot = findAppRoot(extensionPath);
-  const empty = { appRoot: null, cli: null, ls: null, desktop: null, acp: null, exthost: null, plist: null };
+  const empty = { appRoot: null, cli: null, desktop: null, acp: null, exthost: null, plist: null };
   if (!appRoot) return empty;
   return {
     appRoot,
     cli: path.join(appRoot, 'extensions', 'windsurf', 'devin', 'bin', 'devin'),
-    ls: path.join(appRoot, 'extensions', 'windsurf', 'bin', 'language_server_macos_arm'),
     desktop: path.join(appRoot, DESKTOP_BUNDLE),
     acp: path.join(appRoot, 'extensions', 'windsurf', 'dist', 'extension.js'),
     exthost: path.join(appRoot, 'out', 'vs', 'workbench', 'api', 'node', 'extensionHostProcess.js'),
@@ -102,7 +90,7 @@ function artifacts(extensionPath) {
 // Shared artifact classification for the probe and the release report:
 // `stat` carries the usable artifacts (size/mtime keying), `missing` the
 // structural drift entries for the non-critical bundles, and `code` the first
-// critical cli/ls problem. Scanning continues past a critical error so the
+// critical cli problem. Scanning continues past a critical error so the
 // report can still describe the remaining layout.
 function inspectArtifacts(extensionPath) {
   const files = artifacts(extensionPath);
@@ -116,7 +104,7 @@ function inspectArtifacts(extensionPath) {
     const oversized = st && st.isFile() && st.size > SIZE_CAP;
     if (!absent && !oversized) { stat[key] = [st.size, st.mtimeMs]; continue; }
     const artifactCode = absent ? 'artifact-missing' : 'too-large';
-    if (key === 'cli' || key === 'ls') { code ||= artifactCode; continue; }
+    if (key === 'cli') { code ||= artifactCode; continue; }
     missing[key] = [artifactCode];
   }
   return { files, stat, missing, code };
@@ -174,6 +162,18 @@ function appVersionOf(plist) {
   } catch { return null; }
 }
 
+function desktopSupport(appRoot, platform = process.platform) {
+  if (platform !== 'darwin') return { status: 'unsupported-platform' };
+  const root = typeof appRoot === 'string' && path.isAbsolute(appRoot) ? findAppRoot(appRoot) : null;
+  const version = root ? appVersionOf(path.join(root, '..', '..', 'Info.plist')) : null;
+  if (!version || !/^\d+\.\d+\.\d+$/.test(version)) return { status: 'unverifiable' };
+  const current = version.split('.').map(Number);
+  if (!current.every(Number.isSafeInteger)) return { status: 'unverifiable' };
+  const minimum = MIN_DESKTOP_VERSION.split('.').map(Number);
+  const difference = current.findIndex((part, index) => part !== minimum[index]);
+  return { status: difference >= 0 && current[difference] < minimum[difference] ? 'unsupported-version' : 'supported', version };
+}
+
 function writeCache(file, value) {
   const tmp = file + '.tmp-' + process.pid;
   fs.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
@@ -187,22 +187,24 @@ async function checkNativeContract({ extensionPath, cacheFile, log = () => {}, p
     const { files, stat, missing, code } = inspected;
     // Missing desktop/acp/exthost bundles are drift, not unavailable: a renamed
     // or split bundle means an integration surface we can no longer verify, and
-    // that must stay visible. cli/ls absence keeps the old unavailable path,
+    // that must stay visible. cli absence keeps the old unavailable path,
     // as does an unrecognised layout — an environment problem, never cached.
     if (code) {
       log('native-contract-unavailable', { code });
       return { status: 'unavailable', code };
     }
     const informational = {};
+    const appVersion = appVersionOf(files.plist);
     let cache = null;
     try { cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8')); } catch {}
-    const cacheOk = cache && cache.probe === PROBE_VERSION && (cache.status === 'ok' || cache.status === 'drift');
+    const cacheOk = cache && cache.probe === PROBE_VERSION && (cache.status === 'ok' || cache.status === 'drift') &&
+      appVersion !== null && cache.appVersion === appVersion;
     if (cacheOk && cache.stat && JSON.stringify(cache.stat) === JSON.stringify(stat)) {
       return { status: cache.status, reused: true, appVersion: cache.appVersion,
         missing: cache.missing || {}, informational: cache.informational || {} };
     }
     const hashes = [];
-    for (const key of ARTIFACT_KEYS) if (stat[key]) hashes.push(await sha256(files[key]));
+    for (const key of ARTIFACT_KEYS) if (stat[key]) hashes.push(`${key}=${await sha256(files[key])}`);
     const signature = hashes.join(':');
     if (cacheOk && cache.signature === signature) {
       // Bytes identical under a new mtime: reused, and the stat is restamped
@@ -221,7 +223,6 @@ async function checkNativeContract({ extensionPath, cacheFile, log = () => {}, p
       if (infoMiss.length) informational[key] = infoMiss;
     }
     const status = Object.keys(missing).length ? 'drift' : 'ok';
-    const appVersion = appVersionOf(files.plist);
     // Runs only on a real scan — the stat/signature fast paths never open the DB.
     let authStore;
     try { authStore = probeAuthStore({ platform }); } catch { authStore = 'unknown'; }
@@ -238,4 +239,4 @@ async function checkNativeContract({ extensionPath, cacheFile, log = () => {}, p
   }
 }
 
-module.exports = { PROBE_VERSION, REQUIRED, INFORMATIONAL, artifacts, inspectArtifacts, authStoreStatus, sha256, scanMarkers, checkNativeContract };
+module.exports = { PROBE_VERSION, MIN_DESKTOP_VERSION, desktopSupport, appVersionOf, REQUIRED, INFORMATIONAL, artifacts, inspectArtifacts, authStoreStatus, sha256, scanMarkers, checkNativeContract };

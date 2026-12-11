@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const https = require('node:https');
 const zlib = require('node:zlib');
-const { createLsBridge, forward, collect } = require('../src/runtime/bridge.cjs');
+const { forward, collect } = require('../src/runtime/forward.cjs');
 const { buildCatalog } = require('../src/catalog.cjs');
 const wire = require('../src/protocol/wire.cjs');
 const LS = '/exa.language_server_pb.LanguageServerService/';
@@ -12,6 +12,11 @@ const catalog = buildCatalog({ providers: [{ id: 'test', name: 'Test', models: [
 
 async function listen(handler) {
   const server = http.createServer(handler);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  return { port: server.address().port, close: () => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }) };
+}
+async function serveForward(upstreamPort, options) {
+  const server = http.createServer((req, res) => forward(req, res, new URL('http://127.0.0.1:' + upstreamPort + req.url), options));
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   return { port: server.address().port, close: () => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }) };
 }
@@ -26,7 +31,7 @@ async function request(port, pathname, { body = Buffer.alloc(0), headers = {}, m
   });
 }
 
-test('LS bridge preserves native RPC bytes, query, CSRF, streaming response and cancellation headers', async t => {
+test('forward preserves native RPC bytes, query, CSRF, streaming response and cancellation headers', async t => {
   const payload = Buffer.from([0, 1, 0xff, 4]);
   const native = await listen(async (req, res) => {
     assert.equal(req.url, LS + 'Heartbeat?native=value');
@@ -36,9 +41,9 @@ test('LS bridge preserves native RPC bytes, query, CSRF, streaming response and 
     res.write(payload.subarray(0, 2)); res.end(payload.subarray(2));
   });
   t.after(() => native.close());
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog });
-  t.after(() => bridge.close());
-  const response = await request(bridge.port, LS + 'Heartbeat?native=value', {
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog });
+  t.after(() => forwarder.close());
+  const response = await request(forwarder.port, LS + 'Heartbeat?native=value', {
     body: payload, headers: { 'x-codeium-csrf-token': 'test-csrf', 'content-type': 'application/connect+proto' },
   });
   assert.equal(response.status, 200);
@@ -53,9 +58,9 @@ test('catalog augmentation preserves upstream gzip and re-compresses the rewritt
     res.end(zlib.gzipSync(JSON.stringify(original)));
   });
   t.after(() => native.close());
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog });
-  t.after(() => bridge.close());
-  const response = await request(bridge.port, LS + 'GetCliModelConfigs');
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog });
+  t.after(() => forwarder.close());
+  const response = await request(forwarder.port, LS + 'GetCliModelConfigs');
   assert.equal(response.status, 200);
   assert.equal(response.headers['content-encoding'], 'gzip');
   assert.equal(response.headers['transfer-encoding'], undefined);
@@ -85,9 +90,9 @@ test('GetCommandModelConfigs forwards untouched — the command surface is not o
     res.end(JSON.stringify(upstream));
   });
   t.after(() => native.close());
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog });
-  t.after(() => bridge.close());
-  const response = await request(bridge.port, '/exa.api_server_pb.ApiServerService/GetCommandModelConfigs');
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog });
+  t.after(() => forwarder.close());
+  const response = await request(forwarder.port, '/exa.api_server_pb.ApiServerService/GetCommandModelConfigs');
   assert.equal(response.status, 200);
   assert.deepEqual(JSON.parse(response.body), upstream, 'the command surface passes through unaugmented');
 });
@@ -99,50 +104,27 @@ test('a ForSite catalog response is augmented exactly like the base RPC', async 
     res.end(JSON.stringify(original));
   });
   t.after(() => native.close());
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog });
-  t.after(() => bridge.close());
-  const response = await request(bridge.port, LS + 'GetCliModelConfigsForSite');
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog });
+  t.after(() => forwarder.close());
+  const response = await request(forwarder.port, LS + 'GetCliModelConfigsForSite');
   assert.equal(response.status, 200);
   const json = JSON.parse(response.body);
   assert.equal(json.clientModelConfigs.length, 1 + catalog.models.length);
   assert.equal(json.clientModelConfigs.at(-1).modelUid, 'official');
 });
 
-test('unknown catalog-shaped RPCs report once per method, known traffic stays quiet', async t => {
-  const reports = [];
-  const native = await listen((req, res) => {
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end('{}');
-  });
-  t.after(() => native.close());
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog, onUnknownCatalog: method => reports.push(method) });
-  t.after(() => bridge.close());
-  const api = '/exa.api_server_pb.ApiServerService/';
-  await request(bridge.port, api + 'GetModelProviders');
-  await request(bridge.port, api + 'GetModelProviders');
-  assert.deepEqual(reports, ['GetModelProviders'], 'an unknown catalog-like method reports exactly once');
-  await request(bridge.port, api + 'GetChatMessage');
-  assert.deepEqual(reports, ['GetModelProviders'], 'an unrelated RPC reports nothing');
-  await request(bridge.port, api + 'GetCliModelConfigs');
-  assert.deepEqual(reports, ['GetModelProviders'], 'a known catalog RPC reports nothing');
-  await request(bridge.port, api + 'GetModelStatuses');
-  assert.deepEqual(reports, ['GetModelProviders'], 'a reviewed pass-through RPC reports nothing');
-});
-
-test('GetModelStatuses forwards untouched through the bridge', async t => {
+test('GetModelStatuses forwards untouched through forward', async t => {
   const upstream = { modelStatusInfos: [{ modelUid: 'official', status: 2, message: 'warn' }] };
   const native = await listen((req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify(upstream));
   });
   t.after(() => native.close());
-  const reports = [];
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog, onUnknownCatalog: method => reports.push(method) });
-  t.after(() => bridge.close());
-  const response = await request(bridge.port, '/exa.language_server_pb.LanguageServerService/GetModelStatuses');
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog });
+  t.after(() => forwarder.close());
+  const response = await request(forwarder.port, '/exa.language_server_pb.LanguageServerService/GetModelStatuses');
   assert.equal(response.status, 200);
   assert.deepEqual(JSON.parse(response.body), upstream, 'the badge list passes through byte-identical');
-  assert.deepEqual(reports, [], 'a KNOWN_UNCHANGED method never reports');
 });
 
 test('catalog augmentation of an uncompressed upstream stays plain', async t => {
@@ -152,9 +134,9 @@ test('catalog augmentation of an uncompressed upstream stays plain', async t => 
     res.end(JSON.stringify(original));
   });
   t.after(() => native.close());
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog });
-  t.after(() => bridge.close());
-  const response = await request(bridge.port, LS + 'GetCliModelConfigs');
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog });
+  t.after(() => forwarder.close());
+  const response = await request(forwarder.port, LS + 'GetCliModelConfigs');
   assert.equal(response.status, 200);
   assert.equal(response.headers['content-encoding'], undefined);
   assert.equal(Number(response.headers['content-length']), response.body.length);
@@ -171,9 +153,9 @@ test('compressed Connect catalog emits uncompressed frames without stale encodin
     res.end(encoded);
   });
   t.after(() => native.close());
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog });
-  t.after(() => bridge.close());
-  const response = await request(bridge.port, LS + 'GetCliModelConfigs');
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog });
+  t.after(() => forwarder.close());
+  const response = await request(forwarder.port, LS + 'GetCliModelConfigs');
   assert.equal(response.headers['connect-content-encoding'], undefined);
   assert.equal(response.body[0], 0);
   assert.equal(wire.decode(response.body, response.headers).data.clientModelConfigs.length, catalog.models.length);
@@ -186,10 +168,10 @@ test('unrecognized service names and malformed catalogs retain upstream body and
     res.end(encoded);
   });
   t.after(() => native.close());
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog });
-  t.after(() => bridge.close());
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog });
+  t.after(() => forwarder.close());
   for (const pathname of ['/unrelated/GetCliModelConfigs', LS + 'GetCliModelConfigs']) {
-    const response = await request(bridge.port, pathname);
+    const response = await request(forwarder.port, pathname);
     assert.deepEqual(response.body, encoded);
     assert.equal(response.headers['content-encoding'], 'gzip');
   }
@@ -212,23 +194,6 @@ test('buffered native forwards replace chunked framing with the actual content l
   assert.equal(response.body.toString(), 'replay!');
 });
 
-test('LS bridge rejects absolute URLs and supports native origin preflight', async t => {
-  let nativeRequests = 0;
-  const native = await listen((req, res) => { nativeRequests++; res.end(); });
-  t.after(() => native.close());
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog });
-  t.after(() => bridge.close());
-  assert.equal((await request(bridge.port, 'http://example.com/')).status, 400);
-  assert.equal((await request(bridge.port, '//example.com/')).status, 400);
-  const response = await request(bridge.port, LS + 'GetUserStatus', { method: 'OPTIONS', headers: {
-    origin: 'vscode-file://vscode-app', 'access-control-request-headers': 'content-type,x-codeium-csrf-token',
-  } });
-  assert.equal(response.status, 204);
-  assert.equal(response.headers['access-control-allow-origin'], 'vscode-file://vscode-app');
-  assert.equal(response.headers['access-control-allow-headers'], 'content-type,x-codeium-csrf-token');
-  assert.equal(nativeRequests, 0);
-});
-
 test('catalog RPCs report sanitized native models to the observer and keep hidden entries filtered', async t => {
   const hiddenCatalog = { ...catalog, hiddenNativeModelUids: ['official-hidden'] };
   const original = { clientModelConfigs: [
@@ -241,10 +206,10 @@ test('catalog RPCs report sanitized native models to the observer and keep hidde
   });
   t.after(() => native.close());
   const reports = [], events = [];
-  const bridge = await createLsBridge(native.port, { getCatalog: () => hiddenCatalog, onNativeModels: entries => reports.push(entries),
+  const forwarder = await serveForward(native.port, { getCatalog: () => hiddenCatalog, onNativeModels: entries => reports.push(entries),
     log: (event, data) => events.push([event, data]) });
-  t.after(() => bridge.close());
-  const response = await request(bridge.port, LS + 'GetCliModelConfigs');
+  t.after(() => forwarder.close());
+  const response = await request(forwarder.port, LS + 'GetCliModelConfigs');
   assert.equal(response.status, 200);
   const json = JSON.parse(response.body);
   assert.deepEqual(json.clientModelConfigs.map(model => model.modelUid), [...catalog.models.map(model => model.uid), 'official-shown']);
@@ -278,12 +243,12 @@ test('the first catalog response already combines a newly observed eligible nati
   t.after(() => native.close());
   const config = { providers: [{ id: 'test', name: 'Test', models: [{ id: 'lead', label: 'Lead' }] }] };
   let observations = 0;
-  const bridge = await createLsBridge(native.port, {
+  const forwarder = await serveForward(native.port, {
     getCatalog: () => buildCatalog(config, observed),
     onNativeModels: entries => { observations++; observed.push(...entries); },
   });
-  t.after(() => bridge.close());
-  const response = await request(bridge.port, LS + 'GetCliModelConfigs');
+  t.after(() => forwarder.close());
+  const response = await request(forwarder.port, LS + 'GetCliModelConfigs');
   assert.equal(response.status, 200);
   assert.equal(observations, 1, 'one observation callback per catalog response');
   const built = buildCatalog(config, observed);
@@ -312,12 +277,12 @@ test('the first catalog response binds official Sidekick dimensions and unlocks 
   t.after(() => native.close());
   const config = { providers: [{ id: 'test', name: 'Test', models: [{ id: 'lead', label: 'Lead' }] }] };
   const reports = [];
-  const bridge = await createLsBridge(native.port, {
+  const forwarder = await serveForward(native.port, {
     getCatalog: () => buildCatalog(config, observed),
     onNativeModels: entries => { reports.push(entries); observed.push(...entries); },
   });
-  t.after(() => bridge.close());
-  const response = await request(bridge.port, LS + 'GetCliModelConfigs');
+  t.after(() => forwarder.close());
+  const response = await request(forwarder.port, LS + 'GetCliModelConfigs');
   assert.equal(response.status, 200);
   assert.equal(reports.length, 1);
   assert.deepEqual(reports[0].find(entry => entry.uid.startsWith('fusion-'))?.sidekickDimension, { order: 4, name: 'GPT-5.6 Luna High', fastModeOrder: 0 });
@@ -350,10 +315,10 @@ test('forward abandons a connection that never completes the handshake', async t
   const original = http.request;
   http.request = (target, options, callback) => target instanceof URL ? fake : original(target, options, callback);
   try {
-    const bridge = await createLsBridge(9, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
+    const forwarder = await serveForward(9, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
       timeouts: { connectMs: 30, firstResponseMs: 5000, idleMs: 5000 } });
-    t.after(() => bridge.close());
-    const outcome = await settleWithin(request(bridge.port, LS + 'Heartbeat'));
+    t.after(() => forwarder.close());
+    const outcome = await settleWithin(request(forwarder.port, LS + 'Heartbeat'));
     assert.ok(!outcome.timeout, 'the request must not hang waiting for a stalled connection');
     assert.equal(outcome.value.status, 502);
     assert.deepEqual(events.filter(([event]) => event === 'forward-timeout').map(([, data]) => data.phase), ['connect']);
@@ -366,10 +331,10 @@ test('the catalog log reports the mirrored combination count', async t => {
   assert.equal(matrixCatalog.matrixUids.size, 2, 'two models emit the two cross pairs');
   const native = await listen((req, res) => { res.writeHead(200, { 'content-type': 'application/proto' }); res.end(wire.s(7, 'swe-2-medium')); });
   t.after(() => native.close());
-  const bridge = await createLsBridge(native.port, { getCatalog: () => matrixCatalog, log: (event, data) => events.push([event, data]) });
-  t.after(() => bridge.close());
+  const forwarder = await serveForward(native.port, { getCatalog: () => matrixCatalog, log: (event, data) => events.push([event, data]) });
+  t.after(() => forwarder.close());
   const secret = 'Bearer secret-token-value-9f8e7d';
-  const response = await request(bridge.port, '/exa.seat_management_pb.SeatManagementService/GetCliTeamSettings',
+  const response = await request(forwarder.port, '/exa.seat_management_pb.SeatManagementService/GetCliTeamSettings',
     { headers: { authorization: secret } });
   assert.equal(response.status, 200);
   const entry = events.find(([event]) => event === 'catalog');
@@ -389,9 +354,9 @@ test('the catalog log counts every own marker occurrence in the emitted bytes', 
   const events = [];
   const native = await listen((req, res) => { res.writeHead(200, { 'content-type': 'application/proto' }); res.end(wire.s(7, 'swe-2-medium')); });
   t.after(() => native.close());
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]) });
-  t.after(() => bridge.close());
-  const response = await request(bridge.port, LS + 'GetCliModelConfigs');
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]) });
+  t.after(() => forwarder.close());
+  const response = await request(forwarder.port, LS + 'GetCliModelConfigs');
   assert.equal(response.status, 200);
   const entry = events.find(([event]) => event === 'catalog');
   assert.ok(entry, 'a catalog RPC emits the catalog log event');
@@ -409,10 +374,10 @@ test('forward returns 502 when the upstream accepts but never sends headers', as
   const events = [];
   const native = await listen((req, res) => { req.socket.on('close', () => res.destroy()); });
   t.after(() => native.close());
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
     timeouts: { connectMs: 5000, firstResponseMs: 40, idleMs: 5000 } });
-  t.after(() => bridge.close());
-  const outcome = await settleWithin(request(bridge.port, LS + 'Heartbeat'));
+  t.after(() => forwarder.close());
+  const outcome = await settleWithin(request(forwarder.port, LS + 'Heartbeat'));
   assert.ok(!outcome.timeout, 'the request must not hang waiting for response headers');
   assert.equal(outcome.value.status, 502);
   assert.deepEqual(events.filter(([event]) => event === 'forward-timeout').map(([, data]) => data.phase), ['headers']);
@@ -425,10 +390,10 @@ test('forward destroys a stalled body stream after the idle budget without a tot
     res.write('first-chunk');
   });
   t.after(() => native.close());
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
     timeouts: { connectMs: 5000, firstResponseMs: 5000, idleMs: 40 } });
-  t.after(() => bridge.close());
-  const outcome = await settleWithin(request(bridge.port, LS + 'Heartbeat'));
+  t.after(() => forwarder.close());
+  const outcome = await settleWithin(request(forwarder.port, LS + 'Heartbeat'));
   assert.ok(!outcome.timeout, 'a stalled body must not hang the request');
   assert.ok(outcome.error, 'the downstream connection is destroyed after the idle budget');
   assert.deepEqual(events.filter(([event]) => event === 'forward-timeout').map(([, data]) => data.phase), ['body']);
@@ -441,10 +406,10 @@ test('forward-timeout records the rpc name so stalled streams are identifiable',
     res.write('first-chunk');
   });
   t.after(() => native.close());
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
     timeouts: { connectMs: 5000, firstResponseMs: 5000, idleMs: 50 } });
-  t.after(() => bridge.close());
-  await settleWithin(request(bridge.port, LS + 'GetProcessInfo'));
+  t.after(() => forwarder.close());
+  await settleWithin(request(forwarder.port, LS + 'GetProcessInfo'));
   const timeout = events.find(([event]) => event === 'forward-timeout');
   assert.equal(timeout[1].phase, 'body');
   assert.equal(timeout[1].rpc, 'GetProcessInfo');
@@ -460,10 +425,10 @@ test('forward lets a slow but steady stream exceed every total-duration budget',
     }, 40);
   });
   t.after(() => native.close());
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog, log: () => {},
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog, log: () => {},
     timeouts: { connectMs: 5000, firstResponseMs: 5000, idleMs: 120 } });
-  t.after(() => bridge.close());
-  const response = await request(bridge.port, LS + 'Heartbeat');
+  t.after(() => forwarder.close());
+  const response = await request(forwarder.port, LS + 'Heartbeat');
   assert.equal(response.status, 200);
   assert.equal(response.body.toString(), 'chunk-0chunk-1chunk-2chunk-3chunk-4chunk-5chunk-6chunk-7-end');
 });
@@ -479,10 +444,10 @@ test('forward clears all timers and destroys upstream when the client cancels mi
     res.on('close', () => clearInterval(interval));
   });
   t.after(() => native.close());
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
     timeouts: { connectMs: 5000, firstResponseMs: 5000, idleMs: 60 } });
-  t.after(() => bridge.close());
-  const client = http.request({ hostname: '127.0.0.1', port: bridge.port, method: 'POST', path: LS + 'Heartbeat' }, response => {
+  t.after(() => forwarder.close());
+  const client = http.request({ hostname: '127.0.0.1', port: forwarder.port, method: 'POST', path: LS + 'Heartbeat' }, response => {
     response.on('data', () => {});
     response.once('data', () => client.destroy());
   });
@@ -583,10 +548,10 @@ test('a stalled buffered catalog response also hits the body idle budget', async
     res.write('{"partial":');
   });
   t.after(() => native.close());
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
     timeouts: { connectMs: 5000, firstResponseMs: 5000, idleMs: 40 } });
-  t.after(() => bridge.close());
-  const outcome = await settleWithin(request(bridge.port, LS + 'GetCliModelConfigs'));
+  t.after(() => forwarder.close());
+  const outcome = await settleWithin(request(forwarder.port, LS + 'GetCliModelConfigs'));
   assert.ok(!outcome.timeout);
   assert.equal(outcome.value.status, 502, 'the buffered branch replies 502 because headers were never sent');
   assert.deepEqual(events.filter(([event]) => event === 'forward-timeout').map(([, data]) => data.phase), ['body']);
@@ -695,10 +660,10 @@ test('a streaming RPC idles past the regular body budget and still completes', a
     setTimeout(() => res.end('last-chunk'), 200);
   });
   t.after(() => native.close());
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
     timeouts: { connectMs: 5000, firstResponseMs: 5000, idleMs: 40, streamingIdleMs: 5000 } });
-  t.after(() => bridge.close());
-  const outcome = await settleWithin(request(bridge.port, '/exa.x_pb.XService/StreamCascadePanelReactiveUpdates'));
+  t.after(() => forwarder.close());
+  const outcome = await settleWithin(request(forwarder.port, '/exa.x_pb.XService/StreamCascadePanelReactiveUpdates'));
   assert.ok(!outcome.timeout, 'a server-push stream must not be killed by the ordinary idle budget');
   assert.equal(outcome.value.status, 200);
   assert.equal(outcome.value.body.toString(), 'first-chunklast-chunk', 'the response completes intact after the idle gap');
@@ -713,10 +678,10 @@ test('a streaming RPC without an explicit streaming idle carries no body idle li
     setTimeout(() => res.end('last-chunk'), 200);
   });
   t.after(() => native.close());
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
     timeouts: { connectMs: 5000, firstResponseMs: 5000, idleMs: 40 } });
-  t.after(() => bridge.close());
-  const outcome = await settleWithin(request(bridge.port, '/exa.x_pb.XService/StreamCascadePanelReactiveUpdates'));
+  t.after(() => forwarder.close());
+  const outcome = await settleWithin(request(forwarder.port, '/exa.x_pb.XService/StreamCascadePanelReactiveUpdates'));
   assert.ok(!outcome.timeout, 'a server-push stream must not be killed by the ordinary idle budget');
   assert.equal(outcome.value.status, 200);
   assert.equal(outcome.value.body.toString(), 'first-chunklast-chunk', 'the response completes intact after the idle gap');
@@ -730,10 +695,10 @@ test('an explicit streamingIdleMs still bounds a silent stream', async t => {
     res.write('first-chunk');
   });
   t.after(() => native.close());
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
     timeouts: { connectMs: 5000, firstResponseMs: 5000, idleMs: 40, streamingIdleMs: 40 } });
-  t.after(() => bridge.close());
-  const outcome = await settleWithin(request(bridge.port, '/exa.x_pb.XService/StreamCascadePanelReactiveUpdates'));
+  t.after(() => forwarder.close());
+  const outcome = await settleWithin(request(forwarder.port, '/exa.x_pb.XService/StreamCascadePanelReactiveUpdates'));
   assert.ok(!outcome.timeout, 'a stalled stream must not hang the request');
   assert.ok(outcome.error, 'the downstream connection is destroyed after the idle budget');
   assert.deepEqual(events.filter(([event]) => event === 'forward-timeout').map(([, data]) => data.phase), ['body']);
@@ -747,10 +712,10 @@ test('the same idle gap still times out on a non-streaming path', async t => {
     setTimeout(() => res.end('last-chunk'), 200);
   });
   t.after(() => native.close());
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
     timeouts: { connectMs: 5000, firstResponseMs: 5000, idleMs: 40, streamingIdleMs: 5000 } });
-  t.after(() => bridge.close());
-  const outcome = await settleWithin(request(bridge.port, LS + 'Heartbeat'));
+  t.after(() => forwarder.close());
+  const outcome = await settleWithin(request(forwarder.port, LS + 'Heartbeat'));
   assert.ok(!outcome.timeout);
   assert.ok(outcome.error, 'the downstream connection is destroyed after the idle budget');
   assert.deepEqual(events.filter(([event]) => event === 'forward-timeout').map(([, data]) => data.phase), ['body']);
@@ -763,10 +728,10 @@ test('team-settings observations notify once per request and null exactly once p
   const native = await listen((req, res) => respond(req, res));
   t.after(() => native.close());
   const observations = [];
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog,
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog,
     onAllowedUids: observation => observations.push(observation),
     timeouts: { connectMs: 2000, firstResponseMs: 60, idleMs: 2000 } });
-  t.after(() => bridge.close());
+  t.after(() => forwarder.close());
   const json = (status, body) => (req, res) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(body); };
   const nulls = () => observations.filter(o => o === null).length;
   const settledNulls = async (expected, message) => {
@@ -777,26 +742,26 @@ test('team-settings observations notify once per request and null exactly once p
     assert.equal(nulls(), expected, message + ' — exactly once, no error/close re-entry');
   };
   respond = json(200, '{"allowedModelUids":[]}');
-  await request(bridge.port, seat);
-  await request(bridge.port, seat);
+  await request(forwarder.port, seat);
+  await request(forwarder.port, seat);
   assert.deepEqual(observations, [{ kind: 'unrestricted' }, { kind: 'unrestricted' }]);
   respond = json(200, '{"anything":1}');
-  await request(bridge.port, other);
+  await request(forwarder.port, other);
   assert.equal(observations.length, 2, 'an unrelated RPC reports nothing');
   respond = json(200, '{"allowedModelUids":"oops"}');
-  await request(bridge.port, seat);
+  await request(forwarder.port, seat);
   await settledNulls(1, 'a legal non-array allowlist notifies null once');
   respond = json(200, '{not-json');
-  await request(bridge.port, seat);
+  await request(forwarder.port, seat);
   await settledNulls(2, 'undecodable JSON notifies null once');
   respond = json(500, '{}');
-  await request(bridge.port, seat);
+  await request(forwarder.port, seat);
   await settledNulls(3, 'a non-200 upstream notifies null once');
   respond = (req, res) => { req.socket.destroy(); };
-  await request(bridge.port, seat).catch(() => {});
+  await request(forwarder.port, seat).catch(() => {});
   await settledNulls(4, 'a dropped upstream connection notifies null once');
   respond = (req, res) => {};
-  await request(bridge.port, seat).catch(() => {});
+  await request(forwarder.port, seat).catch(() => {});
   await settledNulls(5, 'a header timeout notifies null once');
   let upstreamSawClose;
   const entered = new Promise(resolve => {
@@ -807,7 +772,7 @@ test('team-settings observations notify once per request and null exactly once p
       resolve();
     };
   });
-  const client = http.request({ hostname: '127.0.0.1', port: bridge.port, method: 'POST', path: seat });
+  const client = http.request({ hostname: '127.0.0.1', port: forwarder.port, method: 'POST', path: seat });
   client.on('error', () => {});
   client.end('{}');
   await entered;
@@ -818,7 +783,7 @@ test('team-settings observations notify once per request and null exactly once p
   assert.ok(await Promise.race([upstreamSawClose.then(() => true), new Promise(resolve => setTimeout(() => resolve(false), 3000))]),
     'the abandoned upstream request is torn down');
   respond = json(200, '{"allowedModelUids":["swe-2-medium"]}');
-  await request(bridge.port, seat);
+  await request(forwarder.port, seat);
   await new Promise(resolve => setTimeout(resolve, 120));
   assert.equal(observations.at(-1)?.kind, 'restricted');
   assert.equal(observations.length, 9, 'a finished response never reports a trailing null');
@@ -1266,10 +1231,10 @@ test('an upstream connect refusal logs exactly one forward-failed with phase con
   const probe = await listen(() => {});
   const deadPort = probe.port;
   await probe.close();
-  const bridge = await createLsBridge(deadPort, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
+  const forwarder = await serveForward(deadPort, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
     timeouts: { connectMs: 5000, firstResponseMs: 5000, idleMs: 5000 } });
-  t.after(() => bridge.close());
-  const outcome = await settleWithin(request(bridge.port, LS + 'Heartbeat'));
+  t.after(() => forwarder.close());
+  const outcome = await settleWithin(request(forwarder.port, LS + 'Heartbeat'));
   assert.ok(!outcome.timeout);
   assert.equal(outcome.value.status, 502);
   const failures = events.filter(([event]) => event === 'forward-failed');
@@ -1289,10 +1254,10 @@ test('an upstream drop after piped headers logs exactly one forward-failed with 
     setTimeout(() => res.socket.destroy(), 20);
   });
   t.after(() => native.close());
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
     timeouts: { connectMs: 5000, firstResponseMs: 5000, idleMs: 5000 } });
-  t.after(() => bridge.close());
-  const outcome = await settleWithin(request(bridge.port, LS + 'Heartbeat'));
+  t.after(() => forwarder.close());
+  const outcome = await settleWithin(request(forwarder.port, LS + 'Heartbeat'));
   assert.ok(outcome.error || outcome.timeout || outcome.value, 'the client request settles instead of hanging');
   const failures = events.filter(([event]) => event === 'forward-failed');
   assert.equal(failures.length, 1, 'exactly one failure line even though close and error both fire');
@@ -1310,10 +1275,10 @@ test('a timeout logs forward-timeout only and never forward-failed', async t => 
     res.write('{"partial":');
   });
   t.after(() => native.close());
-  const bridge = await createLsBridge(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
     timeouts: { connectMs: 5000, firstResponseMs: 5000, idleMs: 40 } });
-  t.after(() => bridge.close());
-  const outcome = await settleWithin(request(bridge.port, LS + 'GetCliModelConfigs'));
+  t.after(() => forwarder.close());
+  const outcome = await settleWithin(request(forwarder.port, LS + 'GetCliModelConfigs'));
   assert.ok(!outcome.timeout);
   assert.equal(outcome.value.status, 502);
   assert.equal(events.filter(([event]) => event === 'forward-timeout').length, 1);

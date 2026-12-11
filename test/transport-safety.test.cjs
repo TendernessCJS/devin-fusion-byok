@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const { serveChat } = require('../src/protocol/inference.cjs');
 const { discover } = require('../src/models/discovery.cjs');
-const { forward, collect } = require('../src/runtime/bridge.cjs');
+const { forward, collect } = require('../src/runtime/forward.cjs');
 
 async function listen(t, handler) {
   const server = http.createServer(handler);

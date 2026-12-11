@@ -1,11 +1,11 @@
 ---
 trigger: model_decision
-description: "改 ACP/LS 注入、backend 生命周期、日志、受管设置写入、重试预算或安全校验时必读。"
+description: "改 ACP 注入、backend 生命周期、日志、受管设置写入、重试预算或安全校验时必读。"
 ---
 
 # 运行时与注入（runtime-and-injection）
 
-Devin 私有接口依赖、ACP/LS 注入、backend 生命周期与关闭、日志与密钥纪律、用户设置写入、重试预算、安全边界。
+Devin 私有接口依赖、ACP 注入、backend 生命周期与关闭、日志与密钥纪律、用户设置写入、重试预算、安全边界。
 
 - 全部为 CommonJS（`.cjs`），`package.json` 无 `dependencies`。**不要引入运行时依赖**，也不要改成 ESM。
 - 日志只允许记录模型名、工具名、状态码、计数。**禁止**把 `apiKey`、控制令牌、`authorization` 头、对话正文写入 output channel 或 `runtime.log`；新增日志前确认
@@ -23,14 +23,14 @@ Devin 私有接口依赖、ACP/LS 注入、backend 生命周期与关闭、日�
 - `SOURCE_FILES` 由加载期 require 图推导，机制见 `architecture-boundaries.md`；此处只记禁令：**backend 闭包禁止动态 require**（非字面量 specifier 让推导抛错、起不来）。
 
 - 本扩展不修改 Devin 应用本体、不重新签名、不安装证书、不改系统代理。保持这个前提。
-- 强依赖 Devin 私有接口：LS `Heartbeat` 抓端口（`src/runtime/host/ls-injection.cjs`）、catalog 的 protobuf 字段号与 Connect
-  帧（`src/protocol/wire.cjs`、`src/catalog.cjs`）、ACP 连接器面（`windsurfAcp.registerConnection` /
-  `connector.sendRequest` / `connector.forwardClientRequest`，被 `acp-observer.cjs`、`auto-continue.cjs`、
+- 强依赖 Devin 私有接口：catalog 的 protobuf 字段号与 Connect 帧（`src/protocol/wire.cjs`、`src/catalog.cjs`）、ACP 连接器面
+  （`windsurfAcp.registerConnection` / `connector.sendRequest` / `connector.forwardClientRequest`，被 `acp-observer.cjs`、`auto-continue.cjs`、
   `goal/continue-hook.cjs` 观察与包装）、CLI 的 `WINDSURF_API_SERVER_URL` env 覆盖（经 `devin.acp.agentEnv` 受管设置注入，ACP
   通道的实际入口）、Fast Context 的 `GetDevstralStream`（`src/fast-context/remote-client.cjs`）。这些接口不稳定，改动附近代码时按「可能失败」处理，
-  不要在失败路径上伪装成功。
-- **实测依据与排障判据已分卷到 `runtime-forensics.md`**：`authenticate._meta` 与 env 的凭据优先级、`agentEnv` 只覆盖主 agent、注入是否生效的判据、catalog 两跳与日志归属、连接池残渣、桥的 gzip 体积都在那一卷。**改注入或排查「改了没生效」前必读**；两条禁令仍留在本卷：**不要用 `meta.api_key` 替代 env 注入**，**不要把某一时刻的 `lsof` 计数当作架构常量**。
-- **LS/ACP 注入的三条边界**：`http.request` 补丁是宿主级共享（只有 `windsurfLanguageServer` 是 per-extension）、ACP 只钩未来注册、本地 connector 的终态是 `reconnectingMaxDelay`——判据见 `runtime-forensics.md`。
+  不要在失败路径上伪装成功。legacy Language Server 桥接面已随 Devin 3.17.16 整体退役：本仓不再保留 LS `Heartbeat` 抓端口、`setPort` 包装或目录桥，
+  桌面目录由 auth-status 写入，ACP 仅旁观会话目录；两条健康信号不可互相替代，backend 转发核心在 `src/runtime/forward.cjs`。
+- **实测依据与排障判据已分卷到 `runtime-forensics.md`**：`authenticate._meta` 与 env 的凭据优先级、`agentEnv` 只覆盖主 agent、注入是否生效的判据、catalog 路径与日志归属、连接归属、转发的 gzip 体积都在那一卷。**改注入或排查「改了没生效」前必读**；两条禁令仍留在本卷：**不要用 `meta.api_key` 替代 env 注入**，**不要把某一时刻的 `lsof` 计数当作架构常量**。
+- **ACP 注入的两条边界**：ACP 只钩未来注册、本地 connector 的终态是 `reconnectingMaxDelay`——判据见 `runtime-forensics.md`。LS 时代的 `http.request` 共享补丁已随桥删除，不得作为现状引用。
 - **远端窗口（Remote-SSH/WSL）只提供反向隧道**：完整契约、probe 与 `getRemoteExecServer` 降级语义见 `remote-injection.md`；本地窗口仍走本卷的注入面。
 - 模块归属/`src/runtime` 分区/门面/架构守卫的完整表述见 `architecture-boundaries.md`（职责清单以该卷为准）。
 - **配对/形状判断必须复用出站构造，不要另写一套**（2026-10-26）：`anthropic.cjs` 的 `buildTurns(request)` 是「neutral history → 合并后 turns」的**唯一**实现，`buildAnthropicBody` 与观测用的 `inspectToolPairing` 都复用它。为诊断另写一份合并逻辑会把并行工具结果判成「非相邻」——这是本区块唯一容易做错的地方。诊断**只读不写**：探针在 `buildRequestBody` 之前跑，不得改变报文；新增探针一律「计数 > 0 才记」并包 try/catch，避免每轮刷日志或让观测拖垮请求。

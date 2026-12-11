@@ -45,6 +45,10 @@ function fixture(t) {
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const root = path.join(directory, 'User/globalStorage/local.devin-fusion-byok'), extensionPath = path.join(directory, 'extension');
   fs.mkdirSync(root, { recursive: true }); fs.mkdirSync(extensionPath);
+  const appRoot = path.join(directory, 'Devin.app', 'Contents', 'Resources', 'app');
+  fs.mkdirSync(appRoot, { recursive: true });
+  fs.writeFileSync(path.join(appRoot, '..', '..', 'Info.plist'),
+    '<?xml version="1.0"?><plist><dict><key>CFBundleShortVersionString</key>\n<string>3.17.16</string></dict></plist>');
   const configFile = path.join(root, 'config.json');
   realRequire('./config/config.cjs').admitStorage(root);
   fs.writeFileSync(configFile, JSON.stringify({ enabled: true, goalEnabled: true, providers: [{ id: 'cpa', name: 'CPA', models: [] }] }));
@@ -67,7 +71,7 @@ function fixture(t) {
   const vscode = {
     // The assertions below check the zh-CN copy; pin the display language so
     // automatic language selection keeps choosing it.
-    env: { language: 'zh-cn' },
+    env: { language: 'zh-cn', appRoot },
     ConfigurationTarget: { Global: 1 },
     workspace: { getConfiguration: () => settings, isTrusted: true,
       onDidChangeConfiguration: fn => { preferenceListeners.push(fn); return { dispose() {} }; } },
@@ -112,8 +116,6 @@ function fixture(t) {
       pushNativeModels: async () => ({ pushed: 0, reason: 'empty' }) },
     './runtime/source-identity.cjs': { runtimeIdentity: () => identity },
     './runtime/contract.cjs': { ...realRequire('./runtime/contract.cjs'), rootIdentity: () => identity },
-    './runtime/bridge.cjs': { createLsBridge: async () => ({ port: 4567, close() {} }) },
-    './runtime/host/ls-injection.cjs': { installLsInjection: async options => { await options.createBridge(1234); return { status: {}, dispose: async () => {} }; } },
     './runtime/host/cli-cache.cjs': { CACHE_NAME: /(?:)/, defaultDir: () => '/nonexistent-test-cli-cache',
       inspectCliCaches: () => ({ checked: 0, entries: [], expected: [] }),
       refreshStaleCliCaches: options => { cacheChecks.push(options); return { checked: options.expectedUids.length, refreshed: [], skipped: [], errors: [] }; } },
@@ -121,7 +123,10 @@ function fixture(t) {
     './runtime/host/auto-continue.cjs': loadWithStubbedVscode(autoSource, 'auto-continue.cjs', api),
     './panel/manager.cjs': { ...realRequire('./panel/manager.cjs'), createManager: options => realRequire('./panel/manager.cjs').createManager(options) }
   };
+  const sandboxProcess = Object.create(process);
+  Object.defineProperty(sandboxProcess, 'platform', { value: 'darwin' });
   const loader = createSandboxLoader({ filename, overrides, globals: {
+    process: sandboxProcess,
     AbortController, AbortSignal, setInterval, clearInterval,
     setTimeout: (fn, _ms) => setTimeout(fn, 0), clearTimeout,
     fetch: async () => new Response(JSON.stringify({ ...identity, draining: false })),

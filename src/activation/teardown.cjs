@@ -1,6 +1,6 @@
 'use strict';
 
-// Tears down the activated state: hooks, bridge, observers. The auth hook is
+// Tears down the activated state: hooks, the ready connection, observers. The auth hook is
 // deactivated first so no native call in the teardown window is still being
 // rewritten; the wrapper member itself is restored in the finally below.
 async function teardown(state, { continuation, catalogSync }) {
@@ -19,8 +19,8 @@ async function teardown(state, { continuation, catalogSync }) {
   state.proxyPushedKey = undefined;
   const auth = state.authStatus;
   if (auth) {
-    // Deactivating makes the wrapper inert before the LS bridge dispose runs;
-    // it must not depend on that bridge being alive.
+    // Deactivating makes the wrapper inert before connection disposal runs;
+    // it must not depend on that connection being alive.
     try { auth.deactivate?.(); } catch {}
   }
   try {

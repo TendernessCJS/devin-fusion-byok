@@ -3,7 +3,7 @@
 // R0 structural guardrail for managed agent env under an HTTP proxy (F3/R4).
 // When the user configures `http.proxy`, enable() writes NO_PROXY with loopback
 // exemptions into the managed devin-cli agent environment so the CLI can still
-// reach the local backend and language-server bridge; clearing the proxy
+// reach the local backend; clearing the proxy
 // restores the user's previous value through the receipt flow.
 
 const test = require('node:test');
@@ -89,8 +89,6 @@ function fixture(t, options = {}) {
   // enable.cjs derives the managed env from runtime/port.cjs now, which loads
   // for real here (a leaf module with the same 39842 constant).
   const loader = createSandboxLoader({ filename, overrides: {
-    '../runtime/host/ls-injection.cjs': { installLsInjection: async () => ({ dispose: async () => {} }) },
-    '../runtime/bridge.cjs': { createLsBridge: async () => ({ port: 4567, close() {} }) },
     '../runtime/host/acp-observer.cjs': { installAcpObserver: () => ({ dispose() {} }) },
     '../runtime/host/proxy.cjs': { pushProxy: async ({ config: proxyConfig }) => {
       const entry = { config: proxyConfig, pendingUpdates: updates.length };
@@ -151,7 +149,7 @@ test('without http.proxy the managed devin-cli env contains only WINDSURF_API_SE
 
 // R4 must add a loopback exemption when an HTTP proxy is configured: the
 // managed env must carry NO_PROXY covering 127.0.0.1, localhost, and ::1 so
-// devin-cli traffic to the local backend/bridge never leaves through the
+// devin-cli traffic to the local backend never leaves through the
 // user's proxy.
 test('with http.proxy configured the managed env exempts loopback via both NO_PROXY spellings', async t => {
   const f = fixture(t, { httpConfig: { proxy: 'http://127.0.0.1:7897', noProxy: [] } });

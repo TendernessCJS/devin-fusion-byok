@@ -9,7 +9,7 @@ const wire = require('../protocol/wire.cjs');
 const { parseChat } = require('../protocol/native-chat-codec.cjs');
 const { serveChat } = require('../protocol/inference.cjs');
 const { createCacheSupport } = require('../protocol/cache-support.cjs');
-const { forward, collect } = require('./bridge.cjs');
+const { forward, collect } = require('./forward.cjs');
 const { createRuntimeControl } = require('./backend-control.cjs');
 const { loadNativeCache, saveNativeCache } = require('./native-cache.cjs');
 const { mergeNativeEntry, normalizeNativeEntry, normalizeAllowedUids } = require('../models/native-entry.cjs');
@@ -31,8 +31,8 @@ const KNOWN_ASSIGN_KEYS = new Set(['metadata', 'modelRouterUid', 'model_router_u
 // resolver (activation/effective-origin.cjs) shares the exact same rules.
 // Capability flag for POST /_runtime/native-models. Kept separate from
 // nativeModelsProtocol so the read contract stays unchanged: a host talking to
-// an older backend simply sees no flag and skips pushing instead of erroring.
-const NATIVE_MODELS_INGEST = 1;
+// an older backend sees no v2 flag and skips pushing instead of erroring.
+const NATIVE_MODELS_INGEST = 2;
 const MAX_INGEST_ENTRIES = 5000;
 // Upper bound for the shutdown waits that overlap real work (in-flight requests,
 // monitor flush). Generous enough that ordinary drains finish first, short enough
@@ -44,7 +44,7 @@ const DRAIN_TIMEOUT_MS = 5000;
 // costing a full five seconds of refused requests on every runtime handover.
 const SOCKET_CLOSE_TIMEOUT_MS = 1000;
 
-async function startBackend({ root, port = PORT, log = () => {}, drainTimeoutMs = DRAIN_TIMEOUT_MS,
+async function startBackend({ root, port = PORT, log: writeLog = () => {}, drainTimeoutMs = DRAIN_TIMEOUT_MS,
   socketCloseTimeoutMs = SOCKET_CLOSE_TIMEOUT_MS, initialProxy }) {
   const identity = runtimeIdentity(root);
   const startedAt = new Date().toISOString();
@@ -56,6 +56,7 @@ async function startBackend({ root, port = PORT, log = () => {}, drainTimeoutMs 
   // forwarding with an explicit {httpProxy:'',httpsProxy:'',noProxy:[]}.
   let proxyPolicy = initialProxy === undefined || initialProxy === null ? null : compileProxyPolicy(initialProxy);
   const instanceId = crypto.randomUUID();
+  const log = (event, data) => writeLog(event, data, instanceId);
   const controlToken = crypto.randomBytes(32).toString('hex');
   // Per runtime, not module-scoped: two backends in one process (tests, a dev
   // instance) must not share a pushed origin.
@@ -197,8 +198,8 @@ async function startBackend({ root, port = PORT, log = () => {}, drainTimeoutMs 
   const onAllowedUids = observation => {
     const mode = observation?.kind === 'unrestricted' ? 'unrestricted' : 'restricted';
     const next = normalizeAllowedUids(observation?.uids || []);
-    // A confirmed submission (control POST, or a debounced raw verdict below)
-    // always resets the raw streak, even when it changes nothing.
+    // A debounced raw verdict always resets the raw streak, even when it
+    // changes nothing.
     allowedEmptyStreak = 0;
     if (mode === 'restricted' && !next.length) return;
     if (mode === allowedMode && next.length === allowedUids.size && next.every(uid => allowedUids.has(uid))) return;
@@ -208,10 +209,10 @@ async function startBackend({ root, port = PORT, log = () => {}, drainTimeoutMs 
     log('native-allowed', { count: allowedUids.size, mode: allowedMode });
     scheduleNativeCacheSave();
   };
-  // The raw CLI channel is weaker than a confirmed host submission: an empty
-  // verdict needs three consecutive sightings before it may lift a
-  // restriction, while a restricted verdict applies at once and a malformed
-  // observation (null) only resets the streak.
+  // The raw CLI channel is the sole allowlist writer: an empty verdict needs
+  // three consecutive sightings before it may lift a restriction, while a
+  // restricted verdict applies at once and a malformed observation (null)
+  // only resets the streak.
   const onObservedAllowedUids = observation => {
     if (observation?.kind === 'unrestricted') {
       allowedEmptyStreak += 1;
@@ -303,7 +304,7 @@ async function startBackend({ root, port = PORT, log = () => {}, drainTimeoutMs 
     monitorProtocol: monitor ? 1 : 0,
     getActiveRequests: () => activeRequests, getDraining: () => draining, setDraining: value => { draining = value; },
     monitor, getNativeModels: () => [...observedNatives.values()], getAllowedUids: () => [...allowedUids].sort(), getAllowedMode: () => allowedMode,
-    ingest, onAllowedUids, close,
+    ingest, close,
     upstreamProtocol: 1,
     proxyProtocol: 1,
     getProxyReady: () => proxyPolicy !== null,
@@ -470,10 +471,10 @@ if (require.main === module) {
   const root = process.argv[2];
   if (!root) process.exit(2);
   const logFile = path.join(root, 'runtime.log');
-  const log = (event, data = {}) => {
+  const log = (event, data = {}, instanceId) => {
     try {
       if (fs.existsSync(logFile) && fs.statSync(logFile).size > 2 * 1024 * 1024) fs.renameSync(logFile, logFile + '.previous');
-      fs.appendFileSync(logFile, JSON.stringify({ time: new Date().toISOString(), event, ...data }) + '\n', { mode: 0o600 });
+      fs.appendFileSync(logFile, JSON.stringify({ time: new Date().toISOString(), event, ...data, instanceId }) + '\n', { mode: 0o600 });
     } catch {}
   };
   // Death forensics: only codes/names/enums may be logged — never message

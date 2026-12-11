@@ -25,7 +25,7 @@ description: "改 picker 可见性与角色白名单/Lead·Sidekick 门槛、CLI
 
 ## picker 可见性与白名单
 
-- **picker 可见性契约**：picker 行 = `team_settings` proto **f7 `allowedModelUids` 白名单** ∩ `user_status` f33 **排序组 label 引用** ∩ 非内部 `kind`。内层 f22 **就是 proto `DisplayOption` 枚举**：`0/缺省 UNSPECIFIED → standard-picker`、`8 MODERN_AGENT_CHAT → standard-picker`；`3 MODEL_ROUTER` 仅 arena 关闭时混入；`1 ARENA`/`4 QUICK_REVIEW` 走各自界面；`2/5/6/7` invisible **仅当该 uid 在 catalog 元数据里存在**——菜单项缺元数据时按默认 standard-picker 渲染（`uid=fusion` 即此例）。桌面端 **f7 一次都不被读**——allowlist 是**纯 CLI 侧门控**（CLI 的 `model_configs` 缓存即 f7 过滤后的集合）。面板 `internal` 判定链：`isModelRouter || kind≥1&&kind≠8`（Adaptive/Fusion 官方可见但按用户要求折叠）→ `uid ∉ allowedUids`（**整集替换**而非并集，否则退役 uid 滞留）→ `pickerListed===false` → 启发式兜底（`sources`、harness/维度；顶层 f6 的 `listed` 标记已随 2026-11-25 清理删除）。`pickerListed` 仅在 payload 带排序区时产生（`GetCliModelConfigs` 无排序区，见 forensics 卷）。白名单采集点是 bridge `forward` 里 `GetCliTeamSettings` 的**注入前**快照，经 backend 内存 → `native-cache.json`（含 `allowedUids`）→ 面板。CLI 渲染器行为细节（维度值去重、开关判定、disabled 成员回落、代表模型选取）见 `catalog-and-picker-forensics.md`。 **观测字段曾在全链路被白名单剥失**：`observeNativeModels` 与 `readNativeModels` 的字段重建必须透出 `kind/sources/pickerListed`，否则新信号到不了判定层。
+- **picker 可见性契约**：picker 行 = `team_settings` proto **f7 `allowedModelUids` 白名单** ∩ `user_status` f33 **排序组 label 引用** ∩ 非内部 `kind`。内层 f22 **就是 proto `DisplayOption` 枚举**：`0/缺省 UNSPECIFIED → standard-picker`、`8 MODERN_AGENT_CHAT → standard-picker`；`3 MODEL_ROUTER` 仅 arena 关闭时混入；`1 ARENA`/`4 QUICK_REVIEW` 走各自界面；`2/5/6/7` invisible **仅当该 uid 在 catalog 元数据里存在**——菜单项缺元数据时按默认 standard-picker 渲染（`uid=fusion` 即此例）。桌面端 **f7 一次都不被读**——allowlist 是**纯 CLI 侧门控**（CLI 的 `model_configs` 缓存即 f7 过滤后的集合）。面板 `internal` 判定链：`isModelRouter || kind≥1&&kind≠8`（Adaptive/Fusion 官方可见但按用户要求折叠）→ `uid ∉ allowedUids`（**整集替换**而非并集，否则退役 uid 滞留）→ `pickerListed===false` → 启发式兜底（`sources`、harness/维度；顶层 f6 的 `listed` 标记已随 2026-11-25 清理删除）。`pickerListed` 仅在 payload 带排序区时产生（`GetCliModelConfigs` 无排序区，见 forensics 卷）。白名单采集点是 backend 的 `forward` 里 `GetCliTeamSettings` 的**注入前**快照，经 backend 内存 → `native-cache.json`（含 `allowedUids`）→ 面板。CLI 渲染器行为细节（维度值去重、开关判定、disabled 成员回落、代表模型选取）见 `catalog-and-picker-forensics.md`。 **观测字段曾在全链路被白名单剥失**：`observeNativeModels` 与 `readNativeModels` 的字段重建必须透出 `kind/sources/pickerListed`，否则新信号到不了判定层。
 - **角色列表也要过白名单**：`buildRoleLists`/`buildCatalog` 可选第三参 `allowedUids`（非空=权威全集、null/空=未观测不限制）， `discoverOfficialRoles` 的两侧 claim 与 `discoverAdditionalNativeRoles` 的候选池都对它求交——白名单外 uid（仅 entitlement 来源，如 `MODEL_GPT_OSS_120B`、`pudding-jelly-*`）harness 齐全但组合在 `augmentLocalModelChoices` 注册 f7 时必被丢，列出=假可选。调用点：面板 `publicState`/`setRoleModel`/`selectFusion` + 宿主 `catalog()` + backend `getCatalog`/AssignModel；`migrateFusionConfig` 同样不传（已随预设管线删除，见 `retired-and-deadends.md`）——保留此条只为锁判据： **不该因资格丢用户既有选择**。
 - **Lead/Sidekick 门槛的机制依据（App bundle proto/schema 坐实）**：官方客户端**不做资格计算**——可选组合就是服务端枚举的 fusion 条目集，picker 只做「维度元组→uid」查表。AssignModel 双 router 字段：`model_router_uid`（f2）分配 sidekick、 `fusion_lead_router_uid`（f6）分配 lead；**组合条目的 `harnessUids` 携带 `['fusion', lead真harness]`——lead 的执行通道由组合条目替它声明**，所以成员 lead 无自带 harness 也可当 lead，而 sidekick 经独立 router 解析、组合条目不携带其 harness，故必须自带。**发射侧与 `resolveAssignment`（AssignModel 路径）必须同规则**：`leadNative ? leadHarnessUids : ['fusion']`（`leadHarnessUids` 在 catalog.cjs 里已含 `'fusion'`）。**改这两处中任意一处，必须同时改另一处**，并跑那条逐条比对的回归断言。ModelInfo 官方 schema：`inferenceServerUrl/harnessUids/displayOption/modelFamilyUid/isModelRouter`——与我方 emit 字段名逐一对齐（f18 `inferenceServerUrl` JS 层零消费者，见 `retired-and-deadends.md`）。**字段级语义**：`f4 = 声明窗口`，它同时是「context-window-based」压缩默认值——见 `context-and-compaction.md`；`f20 = harnessUids`（repeated，是**候选列表**），assignment 落的是**单个** `harness_uid`（`ModelAssignmentInfo`）；`f25 = isModelRouter`（官方原生不写＝默认 false，我方 fusion 条目写 1）；`f22 = displayOption`；`f23 = familyUid`。**`f5` 是一条「我方永不发、官方部分条目发」的字段**（值恒为 `LLAMA_WITH_SPECIAL`，语义未确证）；`encodeConfig` 全部不发。**影响未验证，拿到证据前不要改**，也不要写成「官方一律发」——条目计数见 `native-observation-and-cli-cache-forensics.md`。
 
@@ -34,13 +34,11 @@ description: "改 picker 可见性与角色白名单/Lead·Sidekick 门槛、CLI
 ### allowlist 三态与 restricted→unrestricted 链路
 
 `collectAllowedUids` 返回三态：`{kind:'restricted',uids}` / `{kind:'unrestricted'}` / `null`（非该 RPC 或形状坏）。
-proto3 repeated 无法区分「存在但空」与「不存在」，**空是弱信号**，**两条通道各自 N=3 去抖**：
-宿主 `observeAllowedUids` 与 backend 原始观测 `onObservedAllowedUids`（`allowedEmptyStreak`）都要连续 3 次
-unrestricted 才翻转，反向 restricted 单次立即恢复；**从未建立受限权威的宿主不因空 streak 翻转，只能经
-backend 冷启动回显采纳**。bridge 对 GetCliTeamSettings **每请求恰好通知一次**，任何失败（非 200/坏 JSON/
-断连/超时/客户端取消）通知 `null` 并打断连续计数。**确认提交（control POST / 已去抖判定）直调
-`onAllowedUids` 立即生效并重置原始空计数，不再等 3**；unrestricted 时 `allowedUids` 为空仍要推，但
-models 必须非空（空 payload 不推），POST 的模式校验在 ingest 之前。旧缓存缺 `allowedMode` 键=restricted。
+proto3 repeated 无法区分「存在但空」与「不存在」，**空是弱信号**。只有 backend 的原始 CLI 观测可改名单：
+已受限的名单须连续 3 次空观测才解除，单次有效 restricted 立即恢复。forward 对 GetCliTeamSettings
+**每请求恰好通知一次**；非 200、坏 JSON、断连、超时或取消通知 `null`，打断连续计数。
+宿主只采纳认证 GET 的一致名单，无法验证时保留上一次结果。控制面 `nativeModelsIngest=2` 的 POST
+只接受模型及可选 revision，携带 `allowedUids`/`allowedMode` 会在修改目录前拒绝。旧缓存缺 `allowedMode` 键按 restricted 解读。
 
 ### 准入层在 f7 之上
 

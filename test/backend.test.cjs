@@ -11,7 +11,7 @@ const { controlFile } = require('../src/runtime/contract.cjs');
 const { runtimeIdentity } = require('../src/runtime/source-identity.cjs');
 const { PORT } = require('../src/runtime/port.cjs');
 const { resolveUpstreamOrigin } = require('../src/runtime/upstream-origin.cjs');
-const { collect } = require('../src/runtime/bridge.cjs');
+const { collect } = require('../src/runtime/forward.cjs');
 const { buildCatalog, augmentCatalog } = require('../src/catalog.cjs');
 const wire = require('../src/protocol/wire.cjs');
 const http = require('node:http');
@@ -59,7 +59,7 @@ async function fixture(t) {
     module, exports: module.exports, __dirname: path.dirname(filename),
     process, Buffer, URL, AbortController, setTimeout, clearTimeout,
     require(name) {
-      if (name === './bridge.cjs') return {
+      if (name === './forward.cjs') return {
         collect,
         async forward(req, res, target, options) {
           const body = options.body ?? await collect(req);
@@ -99,6 +99,8 @@ test('runtime health exposes ownership and source identity without exposing its 
   assert.equal(health.managementProtocol, 1);
   assert.equal(health.activeRequests, 0);
   assert.equal(health.instanceId, control.instanceId);
+  const ready = f.logs.find(([event]) => event === 'ready');
+  assert.equal(ready?.[2], health.instanceId, 'runtime log events carry the owning backend instance as their third callback argument');
   assert.match(control.token, /^[a-f0-9]{64}$/);
   assert.ok(!JSON.stringify(health).includes(control.token));
   assert.ok(!JSON.stringify(f.logs).includes(control.token));
@@ -183,7 +185,7 @@ test('native model requests, unknown model IDs and wrong RPC services never sele
 
 test('forwarded catalog logs carry the client peer port', async t => {
   const f = await fixture(t);
-  // The real bridge emits `catalog` through the log handle it is handed; here the
+  // The real forward emits `catalog` through the log handle it is handed; here the
   // stub drives the same handle so the test sees exactly what the wrapper adds.
   f.setForwardHook((req, options) => options.log('catalog', { rpc: req.url.split('/').pop() }));
   const rpc = '/exa.seat_management_pb.SeatManagementService/GetUserStatus';
@@ -324,7 +326,7 @@ test('a retired official preset stops voting once the complete catalog omits it'
   await ask();
   // The payload comes from the sandbox realm, so its Object.prototype differs.
   assert.equal(prune().at(-1)?.[1]?.count, 1, 'a preset missing from the complete catalog is dropped');
-  // The bridge reports the full service path; comparing that to the bare method
+  // forward reports the full service path; comparing that to the bare method
   // name is what silently disabled the sync in the shipped build, so both
   // spellings have to prune identically.
   f.setNatives(null);
@@ -453,7 +455,7 @@ test('close drains in-flight RPCs, keeps health during the monitor flush, then r
         async snapshot() { return {}; },
         close() { monitorCloseStarted = true; return new Promise(resolve => { releaseMonitor = resolve; }); },
       }) };
-      if (name === './bridge.cjs') return { collect, async forward(req, res) { held.push(res); } };
+      if (name === './forward.cjs') return { collect, async forward(req, res) { held.push(res); } };
       return realRequire(name);
     },
   }, { filename });
@@ -580,7 +582,7 @@ test('the host can push its richer observations and the backend serves them', as
   const f = await fixture(t);
   const { pushNativeModels } = require('../src/runtime/host/native-models.cjs');
   const health = await f.health();
-  assert.equal(health.nativeModelsIngest, 1, 'the ingest capability is advertised');
+  assert.equal(health.nativeModelsIngest, 2, 'the ingest capability is advertised');
   const endpoint = f.base + '/_runtime/native-models';
   // The shape the native extension really reports: the model itself plus the
   // official pairing entry that binds it as a Sidekick.
@@ -629,14 +631,17 @@ test('a push is refused when identity, capability or the payload do not line up'
   assert.deepEqual(await pushNativeModels({ root: f.root, port: f.backend.port, models: [] }), { pushed: 0, reason: 'empty' });
   // A dead port is a skip, never a throw: the host keeps its own richer view.
   assert.deepEqual((await pushNativeModels({ root: f.root, port: 1, models })).reason, 'unavailable');
-  // An older backend advertises no ingest capability and is left alone.
-  const legacy = await fixture(t);
-  const legacyFetch = async (url, options) => {
-    if (String(url).endsWith('/health')) return { ok: true, json: async () => ({ ...(await legacy.health()), nativeModelsIngest: undefined }) };
-    throw new Error('must not push');
-  };
-  assert.deepEqual(await pushNativeModels({ root: legacy.root, port: legacy.backend.port, models, request: legacyFetch }),
-    { pushed: 0, reason: 'unsupported' });
+  // Missing and v1 ingest capabilities are older contract shapes: neither may
+  // receive a models-only v2 push.
+  for (const capability of [undefined, 1]) {
+    const legacy = await fixture(t);
+    const legacyFetch = async (url, options) => {
+      if (String(url).endsWith('/health')) return { ok: true, json: async () => ({ ...(await legacy.health()), nativeModelsIngest: capability }) };
+      throw new Error('must not push');
+    };
+    assert.deepEqual(await pushNativeModels({ root: legacy.root, port: legacy.backend.port, models, request: legacyFetch }),
+      { pushed: 0, reason: 'unsupported' });
+  }
 });
 
 test('the ingest endpoint validates and echoes the push revision', async t => {
@@ -677,7 +682,7 @@ async function stuckFixture(t, drainTimeoutMs = 60) {
     require(name) {
       // The RPC is accepted and then never answered: exactly the shape a dropped
       // stream leaves behind.
-      if (name === './bridge.cjs') return { collect, async forward(req, res) { held.push(res); } };
+      if (name === './forward.cjs') return { collect, async forward(req, res) { held.push(res); } };
       return realRequire(name);
     },
   }, { filename });
@@ -826,7 +831,10 @@ test('native ingest is authenticated, origin-blocked, filters bad and own entrie
     { uid: 'dfbyok-own', label: 'Own', disabled: false, isModelRouter: false, harnessUids: ['fusion'] },
     { uid: '', label: 'Broken' },
     null,
-  ], allowedUids: ['native-beta', 'dfbyok-own', 'native-alpha', 'native-alpha'] };
+  ] };
+  f.setForwardHook((req, options) => options.onAllowedUids?.({ kind: 'restricted',
+    uids: ['native-beta', 'dfbyok-own', 'native-alpha', 'native-alpha'] }));
+  await fetch(f.base + API + 'GetUserStatus', { method: 'POST', body: 'native' });
   assert.equal((await fetch(endpoint)).status, 403, 'the read is authenticated too');
   const pushed = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(payload) });
   assert.equal(pushed.status, 200);
@@ -848,35 +856,30 @@ test('native ingest is authenticated, origin-blocked, filters bad and own entrie
   assert.deepEqual(after, listed, 'rejected writes never move the stored catalog or allowlist');
 });
 
-test('a confirmed empty restricted submission resets the raw unrestricted streak', async t => {
+test('legacy allowlist writes are rejected before mutating entries or CLI-owned state', async t => {
   const f = await fixture(t);
   const endpoint = f.base + '/_runtime/native-models';
   const headers = { authorization: 'Bearer ' + f.control().token, 'content-type': 'application/json' };
   const post = payload => fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(payload) });
   const read = async () => (await fetch(endpoint, { headers })).json();
-  assert.equal((await post({ models: [], allowedUids: ['swe-2-max'] })).status, 200);
-  assert.equal((await read()).allowedMode, 'restricted');
-
-  let observeRaw;
-  f.setForwardHook((req, options) => { observeRaw ??= options.onAllowedUids; });
+  const entry = { uid: 'swe-2-high', label: 'P', disabled: false, isModelRouter: false, harnessUids: ['h'] };
+  const extra = { uid: 'swe-2-extra', label: 'X', disabled: false, isModelRouter: false, harnessUids: ['h'] };
+  f.setForwardHook((req, options) => options.onAllowedUids?.({ kind: 'restricted', uids: ['swe-2-max'] }));
   await fetch(f.base + API + 'GetUserStatus', { method: 'POST', body: 'native' });
-  assert.equal(typeof observeRaw, 'function');
-  observeRaw({ kind: 'unrestricted' });
-  observeRaw({ kind: 'unrestricted' });
-  assert.equal((await post({ models: [], allowedUids: [] })).status, 200,
-    'the confirmed empty submission is accepted without replacing the allowlist');
-
-  observeRaw({ kind: 'unrestricted' });
-  let listed = await read();
-  assert.equal(listed.allowedMode, 'restricted', 'one post-confirmation raw sighting must not reopen the catalog');
-  assert.deepEqual(listed.allowedUids, ['swe-2-max']);
-  observeRaw({ kind: 'unrestricted' });
-  listed = await read();
-  assert.equal(listed.allowedMode, 'restricted', 'the reset streak still needs a third consecutive sighting');
-  observeRaw({ kind: 'unrestricted' });
-  listed = await read();
-  assert.equal(listed.allowedMode, 'unrestricted');
-  assert.deepEqual(listed.allowedUids, []);
+  assert.equal((await post({ models: [entry] })).status, 200);
+  const before = await read();
+  assert.equal(before.allowedMode, 'restricted');
+  assert.deepEqual(before.allowedUids, ['swe-2-max']);
+  for (const legacy of [
+    { allowedUids: ['injected'] },
+    { allowedMode: 'unrestricted' },
+    { allowedMode: 'unrestricted', allowedUids: ['injected'] },
+  ]) {
+    assert.equal((await post({ models: [extra], ...legacy })).status, 400,
+      JSON.stringify(Object.keys(legacy)) + ' is a legacy write shape');
+  }
+  const after = await read();
+  assert.deepEqual(after, before, 'the rejections happened before entries or the CLI-owned allowlist mutated');
 });
 
 test('close is bounded: an abandoned in-flight request hits drain-timeout and stopped still resolves', async t => {
@@ -891,7 +894,7 @@ test('close is bounded: an abandoned in-flight request hits drain-timeout and st
     process, Buffer, URL, AbortController, setTimeout, clearTimeout,
     require(name) {
       // Responses are written but never ended, so the request drains never.
-      if (name === './bridge.cjs') return { collect, async forward(req, res) { res.writeHead(200); held.set(req.url, res); } };
+      if (name === './forward.cjs') return { collect, async forward(req, res) { res.writeHead(200); held.set(req.url, res); } };
       return realRequire(name);
     },
   }, { filename });
@@ -1075,7 +1078,7 @@ test('a pushed upstream origin is scoped to its own backend instance', async t =
     module, exports: module.exports, __dirname: path.dirname(filename),
     process, Buffer, URL, AbortController, setTimeout, clearTimeout,
     require(name) {
-      if (name === './bridge.cjs') return { collect, async forward(req, res, target) {
+      if (name === './forward.cjs') return { collect, async forward(req, res, target) {
         forwarded.push(target.href);
         res.writeHead(200, { 'content-type': 'text/plain' }); res.end('official');
       } };
@@ -1348,11 +1351,13 @@ test('an already-aborted signal rejects httpFetch instead of crashing the host',
 test('the mirror option widens the catalog scope while the stored allowlist stays restricted', async t => {
   const f = await fixture(t);
   const headers = { authorization: 'Bearer ' + f.control().token, 'content-type': 'application/json' };
+  f.setForwardHook((req, options) => options.onAllowedUids?.({ kind: 'restricted', uids: ['swe-2-max'] }));
+  await fetch(f.base + API + 'GetUserStatus', { method: 'POST', body: 'native' });
   const pushed = await fetch(f.base + '/_runtime/native-models', { method: 'POST', headers, body: JSON.stringify({ models: [
     { uid: 'swe-2-max', label: 'SWE-2 Max', disabled: false, isModelRouter: false, harnessUids: ['swe-1p6'] },
     { uid: 'swe-odd', label: 'Odd', disabled: false, isModelRouter: false, harnessUids: ['odd-harness'] },
     { uid: 'gpt-5-6-luna-high', label: 'GPT-5.6 Luna High', disabled: false, isModelRouter: false, harnessUids: ['gpt-5p6'] },
-  ], allowedUids: ['swe-2-max'] }) });
+  ] }) });
   assert.equal(pushed.status, 200);
   const listed = await (await fetch(f.base + '/_runtime/native-models', { headers })).json();
   assert.equal(listed.allowedMode, 'restricted');
@@ -1360,7 +1365,7 @@ test('the mirror option widens the catalog scope while the stored allowlist stay
   let getCatalog;
   f.setForwardHook((req, options) => { getCatalog ??= options.getCatalog; });
   await fetch(f.base + API + 'GetUserStatus', { method: 'POST', body: 'native' });
-  assert.ok(getCatalog, 'the bridge captured the live catalog builder');
+  assert.ok(getCatalog, 'forward captured the live catalog builder');
   const config = JSON.parse(fs.readFileSync(path.join(f.root, 'config.json'), 'utf8'));
   const matrix = catalog => [...catalog.matrixUids].sort();
   const roleUids = catalog => Object.values(catalog.rolePool).flatMap(items => items.map(item => item.uid)).sort();

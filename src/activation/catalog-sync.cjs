@@ -3,30 +3,28 @@ const { readNativeModels, pushNativeModels, isUpstreamUid } = require('../runtim
 const { mergeNativeEntry, normalizeNativeEntry, normalizeAllowedUids } = require('../models/native-entry.cjs');
 
 function createCatalogSync({ root, config, lifecycleView, log, onChange, pushIntervalMs = 5000 }) {
-  const ALLOWED_UNRESTRICTED_STREAK = 3;
   const nativeModels = new Map();
-  // Complete-set verdict from team settings: whichever observation arrived
-  // last decides which official uids the account may actually select.
+  // Complete-set verdict from team settings: the backend's CLI observation is
+  // the only writer; the host adopts verified reads but never uploads it.
   let nativeAllowedUids = new Set();
-  let nativeAllowedMode = 'restricted', nativeAllowedEmptyStreak = 0;
-  let nativeAllowedObserved = false, nativeAllowedDiverged = false;
+  let nativeAllowedMode = 'unknown', nativeBackendInstance;
   let nativeCatalogStatus = 'loading', nativeAuthoritative = false;
   // Waiters for the first flip into an authoritative state. The first settled
   // refresh() promise is not that signal: a cold backend answers within
   // milliseconds with status 'unavailable' and count 0 (measured 2026-12-04),
   // so anything keyed on "the first sync landed" can still observe a half-built
-  // catalog. These resolve exactly once, at the flip; stop() leaves them
-  // pending (callers carry their own timeout).
-  const authoritativeWaiters = [];
+  // catalog. These resolve exactly once, true at the flip and false when this
+  // generation stops or the caller cancels its own wait.
+  const authoritativeWaiters = new Set();
   let nativeRevision = 0, lastPushedRevision = 0, nativeSyncSize = -1;
   let nativePushStale = false;
-  let pushTimer, lastPushAt = 0;
+  let pushTimer, pushAbort, lastPushAt = 0;
   let syncAbort, syncPending, syncTimer;
   // The push gate tracks what was actually accepted, not what was attempted:
-  // nativeRevision increments whenever the local catalog or the allowed
-  // uid set changes, and lastPushedRevision advances only after a push the
-  // backend accepted. A failed or skipped attempt therefore retries on the
-  // next refresh instead of silently pinning the revision it claimed.
+  // nativeRevision increments whenever the local model catalog changes, and
+  // lastPushedRevision advances only after a push the backend accepted. A
+  // failed or skipped attempt therefore retries on the next refresh instead of
+  // silently pinning the revision it claimed.
   const pushPayload = () => [...nativeModels.values()].filter(entry => isUpstreamUid(entry?.uid));
   // This host's own observations, kept across refreshes. The published view
   // (nativeModels) is rebuilt from this pool plus the backend's copy on
@@ -49,22 +47,28 @@ function createCatalogSync({ root, config, lifecycleView, log, onChange, pushInt
   // it must also drop any authority a previous ready answer established.
   const markUnsupported = () => { nativeCatalogStatus = 'unsupported'; nativeAuthoritative = false; };
   const pushToBackend = () => {
-    if (!lifecycleView.isLive() || pushTimer !== undefined) return;
+    if (!lifecycleView.isLive() || pushTimer !== undefined || pushAbort) return;
     // Nothing to offer yet: an empty payload must not advance the pushed
     // revision, or the first useful observation will look unchanged.
     if (!pushPayload().length) return;
     const forced = nativePushStale === true;
     if (!forced && !(nativeRevision > lastPushedRevision)) return;
+    const generation = lifecycleView.generation();
     const wait = Math.max(0, lastPushAt + pushIntervalMs - Date.now());
     pushTimer = setTimeout(() => {
       pushTimer = undefined;
-      if (!lifecycleView.isLive()) return;
+      if (!lifecycleView.isLive() || lifecycleView.isSuperseded(generation) || lifecycleView.isDisposed()) return;
       lastPushAt = Date.now();
-      nativePushStale = false;
       const revision = nativeRevision;
-      pushNativeModels({ root, models: pushPayload(), allowedUids: [...nativeAllowedUids], allowedMode: nativeAllowedMode, revision })
+      const instance = nativeBackendInstance;
+      const abort = new AbortController();
+      pushAbort = abort;
+      pushNativeModels({ root, models: pushPayload(), revision, expectedInstance: instance, signal: abort.signal })
         .then(result => {
+          if (!lifecycleView.isLive() || lifecycleView.isSuperseded(generation) || lifecycleView.isDisposed() ||
+              abort.signal.aborted || instance !== nativeBackendInstance) return;
           if (result?.pushed) {
+            nativePushStale = false;
             if (revision > lastPushedRevision) lastPushedRevision = revision;
             if (result.revision !== undefined && result.revision !== revision) {
               log('native-push-revision-mismatch', { sent: revision, echoed: result.revision });
@@ -72,7 +76,8 @@ function createCatalogSync({ root, config, lifecycleView, log, onChange, pushInt
             log('native-push', { pushed: result.pushed, count: result.count, improved: result.improved === true });
           } else if (result?.reason && result.reason !== 'empty') log('native-push-skip', { reason: result.reason });
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => { if (pushAbort === abort) pushAbort = undefined; });
     }, wait);
     pushTimer.unref?.();
   };
@@ -86,6 +91,13 @@ function createCatalogSync({ root, config, lifecycleView, log, onChange, pushInt
       try { result = await readNativeModels({ root, signal: abort.signal }); }
       catch { result = { status: 'unavailable', models: [] }; }
       if (abort.signal.aborted || lifecycleView.isSuperseded(generation) || lifecycleView.isDisposed()) return;
+      if (result.instanceId && result.instanceId !== nativeBackendInstance) {
+        if (nativeBackendInstance) {
+          nativePushStale = true;
+          lastPushedRevision = 0;
+        }
+        nativeBackendInstance = result.instanceId;
+      }
       nativeCatalogStatus = result.status;
       // The first transition into an authoritative state must bump the
       // revision even when the models are identical: the activation-time cache
@@ -97,40 +109,21 @@ function createCatalogSync({ root, config, lifecycleView, log, onChange, pushInt
       const authoritative = result.status === 'ready' && result.models.length > 0;
       const authorityFlip = authoritative && nativeAuthoritative !== true;
       nativeAuthoritative = authoritative;
-      // Once this host has an authoritative allowlist (its own observation, or
-      // one cold-start adoption below), a backend echo is advisory only: an
-      // older copy must not roll the set back. A mismatch is logged once per
-      // divergence spell; an empty echo additionally means the backend lost the
-      // list, which arms a forced repush. The echo is processed before the
-      // view decision: the allowlist channel is independent of catalog
-      // completeness, so a retained view must not skip it.
+      // The backend echo is authoritative, but only a coherent verdict may
+      // replace the last verified view. Malformed or absent echoes retain the
+      // previous restriction instead of widening it; the echo is processed
+      // before the view decision because this channel is independent of
+      // catalog completeness.
       let changed = false;
-      if (Array.isArray(result.allowedUids)) {
-        const echoMode = result.allowedMode === 'unrestricted' ? 'unrestricted' : 'restricted';
-        const next = new Set(result.allowedUids);
-        const same = next.size === nativeAllowedUids.size && ![...next].some(uid => !nativeAllowedUids.has(uid));
-        if (nativeAllowedObserved === true) {
-          if (echoMode === 'restricted' && next.size === 0) {
-            // Unrestricted hosts read an empty echo as agreement, not loss.
-            if (nativeAllowedMode === 'restricted' && nativeAllowedUids.size > 0 && nativePushStale !== true) {
-              nativePushStale = true;
-              log('native-allowed-backend-lost', { count: nativeAllowedUids.size });
-            }
-          } else nativePushStale = false;
-          if (!same) {
-            if (nativeAllowedDiverged !== true) {
-              nativeAllowedDiverged = true;
-              log('native-allowed-diverged', { host: nativeAllowedUids.size, backend: next.size });
-            }
-          } else nativeAllowedDiverged = false;
-        } else if (echoMode === 'unrestricted') {
-          if (nativeAllowedMode !== 'unrestricted' || nativeAllowedUids.size) changed = true;
-          nativeAllowedMode = 'unrestricted';
-          nativeAllowedUids = new Set();
-          nativeAllowedObserved = true;
-        } else if (next.size) {
-          if (!same) { nativeAllowedUids = next; changed = true; }
-          nativeAllowedObserved = true;
+      if ((result.status === 'ready' || result.status === 'empty') && Array.isArray(result.allowedUids)) {
+        const next = normalizeAllowedUids(result.allowedUids);
+        const mode = result.allowedMode === 'unrestricted' && next.length === 0 ? 'unrestricted'
+          : result.allowedMode === 'restricted' && next.length > 0 ? 'restricted'
+          : 'unknown';
+        if (mode !== 'unknown' &&
+            (mode !== nativeAllowedMode || next.length !== nativeAllowedUids.size || next.some(uid => !nativeAllowedUids.has(uid)))) {
+          nativeAllowedMode = mode;
+          nativeAllowedUids = new Set(next);
         }
       }
       // A non-authoritative answer is not an empty catalog. Rebuilding from
@@ -172,7 +165,7 @@ function createCatalogSync({ root, config, lifecycleView, log, onChange, pushInt
       const published = commit({ bumpRevision: changed });
       // Release replay waiters after the merged view is in place, without
       // waiting for the asynchronous panel publication.
-      if (authorityFlip) while (authoritativeWaiters.length) authoritativeWaiters.shift()();
+      if (authorityFlip) for (const finish of authoritativeWaiters) finish(true);
       await published;
     })().finally(() => { if (syncAbort === abort) { syncAbort = undefined; syncPending = undefined; } });
     return syncPending;
@@ -186,40 +179,13 @@ function createCatalogSync({ root, config, lifecycleView, log, onChange, pushInt
     clearInterval(syncTimer); syncTimer = undefined;
     syncAbort?.abort(); syncAbort = undefined; syncPending = undefined;
     if (pushTimer !== undefined) { clearTimeout(pushTimer); pushTimer = undefined; }
+    pushAbort?.abort(); pushAbort = undefined;
+    for (const finish of authoritativeWaiters) finish(false);
     // A re-enabled generation must wait for its own fresh authoritative
     // observation instead of inheriting this one's verdict. The published
     // model snapshot itself is retained for rendering.
     nativeAuthoritative = false;
     nativeCatalogStatus = 'loading';
-  };
-  const observeAllowed = observation => {
-    if (!lifecycleView.isLive()) return;
-    if (observation?.kind === 'unrestricted') {
-      // "Empty" is a weak signal (proto3 cannot tell absent from present-but-
-      // empty), so flipping to unrestricted requires a streak; a restricted
-      // observation below restores in a single pass. A host that never saw a
-      // restricted verdict ignores the streak entirely — the backend's
-      // cold-start echo is its only way to learn it is unrestricted.
-      if (nativeAllowedMode === 'unrestricted') return;
-      nativeAllowedEmptyStreak += 1;
-      if (nativeAllowedObserved !== true || nativeAllowedEmptyStreak < ALLOWED_UNRESTRICTED_STREAK) return;
-      nativeAllowedEmptyStreak = 0;
-      const cleared = nativeAllowedUids.size;
-      nativeAllowedUids = new Set();
-      nativeAllowedMode = 'unrestricted';
-      nativeAllowedObserved = true;
-      log('native-allowed-cleared', { cleared });
-      void commit({ bumpRevision: true });
-      return;
-    }
-    nativeAllowedEmptyStreak = 0;
-    const normalized = normalizeAllowedUids(observation?.uids || []);
-    if (!normalized.length) return;
-    if (nativeAllowedMode === 'unrestricted') nativeAllowedMode = 'restricted';
-    if (normalized.length === nativeAllowedUids.size && normalized.every(uid => nativeAllowedUids.has(uid))) return;
-    nativeAllowedUids = new Set(normalized);
-    nativeAllowedObserved = true;
-    void commit({ bumpRevision: true });
   };
   const observeModels = entries => {
     if (!Array.isArray(entries)) return;
@@ -239,17 +205,25 @@ function createCatalogSync({ root, config, lifecycleView, log, onChange, pushInt
     }
     if (changed && !lifecycleView.isDisposed()) try { void commit({ bumpRevision: true }); } catch {}
   };
-  // Never rejects: a stopped sync simply leaves the promise pending, and the
-  // caller's own timeout decides how long authority is worth waiting for.
-  const whenAuthoritative = () => nativeAuthoritative === true
-    ? Promise.resolve()
-    : new Promise(resolve => { authoritativeWaiters.push(resolve); });
+  const whenAuthoritative = ({ signal } = {}) => {
+    if (signal?.aborted) return Promise.resolve(false);
+    if (nativeAuthoritative) return Promise.resolve(true);
+    return new Promise(resolve => {
+      const finish = ready => {
+        authoritativeWaiters.delete(finish);
+        signal?.removeEventListener('abort', cancel);
+        resolve(ready);
+      };
+      const cancel = () => finish(false);
+      authoritativeWaiters.add(finish);
+      signal?.addEventListener('abort', cancel, { once: true });
+    });
+  };
   const read = () => ({ models: structuredClone([...nativeModels.values()]), allowedUids: new Set(nativeAllowedUids),
     allowedMode: nativeAllowedMode, status: nativeCatalogStatus, authoritative: nativeAuthoritative });
   const diagnostics = () => ({ revision: nativeRevision, lastPushedRevision, pushStale: nativePushStale,
-    authoritative: nativeAuthoritative, syncSize: nativeSyncSize,
-    allowedObserved: nativeAllowedObserved, allowedDiverged: nativeAllowedDiverged, emptyStreak: nativeAllowedEmptyStreak });
-  return { read, observeModels, observeAllowed, refresh, markUnsupported, start, stop, diagnostics, whenAuthoritative };
+    authoritative: nativeAuthoritative, syncSize: nativeSyncSize });
+  return { read, observeModels, refresh, markUnsupported, start, stop, diagnostics, whenAuthoritative };
 }
 
 module.exports = { createCatalogSync };

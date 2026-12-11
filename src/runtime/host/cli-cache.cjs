@@ -384,7 +384,7 @@ function refreshStaleCliCaches({ dir, expectedUids = [], staleProbe, augment, fo
     }
     try {
       // The CLI owns these files too: it fetches the augmented catalog through
-      // the bridge and persists it on its own schedule, so the bytes we augmented
+      // backend forwarding and persists it on its own schedule, so the bytes we augmented
       // can already be superseded by the time this lands. Overwriting a fresher
       // payload with an augmentation of an older one would drop whatever it just
       // stored, and the check runs on every native sync, so a changed file is

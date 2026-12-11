@@ -37,7 +37,7 @@ description: "排查「这个数字/结论是哪来的」、核对已下线模�
 
 - `native-cache.json` 是**观测缓存**，不是用户状态：官方目录一变，条目就该跟着变。旧实现只做并集，于是官方已下线的组合一直留在缓存里继续投票（`fusion-claude-fable-5-1-medium-sidekick-glm-5-2` 这类），最终把维度 order 抬到错误的值。
 - 现在 `GetCliModelConfigs`（完整可选目录）到达时，`fusion-*` 条目按批次**整体同步**：本批没有的 fusion 条目从观测里删除，普通原生条目仍取并集（entitlement 通道会带平目录里没有的行）。用户状态不在缓存里——启用/禁用由扩展配置持有，存活条目的 `disabled` 直接跟官方最新值走。
-- 另一条污染源是**自镜像**：我们发射的 native×native 组合 uid 与官方同形，CLI 缓存回读时会当成原生观测。现在 bridge 把上一份目录的 `matrixUids` 通过 `onEmitted` 交给 backend，ingest 时直接跳过这些 uid。
+- 另一条污染源是**自镜像**：我们发射的 native×native 组合 uid 与官方同形，CLI 缓存回读时会当成原生观测。现在 forward 把上一份目录的 `matrixUids` 通过 `onEmitted` 交给 backend，ingest 时直接跳过这些 uid。
 
 ## 已下线与零匹配项（2026-11-25 核对）
 
@@ -50,7 +50,7 @@ description: "排查「这个数字/结论是哪来的」、核对已下线模�
 
 - 2026-10-24 实测：删掉全部 `model_configs` 只会让 **当时当前的 v6** 代际回来（两个身份、一分钟内），v1–v5 不会自愈，触发路径未确认——所以禁止改名/删除，只能在原地重写。
 - 2026-11-25：活动代际是 **v7**（`model_configs_v7.b0239737b4184efa.bin` 与 `…ca58930127d504dd.bin` 两份，同属两个登录身份；`b023` 含我方条目，`ca58` 是纯官方）。
-- `GetCascadeModelConfigs` 在当前流量里从未出现（2026-10-15 记录）；`GetCommandModelConfigs` 同样从未出现（来源只有 `cli`/`entitlement`），2026-11-25 已从观测面与 bridge 的 catalog 正则里移除，请求改为逐字节透传。`src/activation/native-contract.cjs` 的 LS 标记表**不跟着改**——那是探测 Devin 二进制用的，不是我们的兼容面。
+- `GetCascadeModelConfigs` 在当前流量里从未出现（2026-10-15 记录）；`GetCommandModelConfigs` 同样从未出现（来源只有 `cli`/`entitlement`），2026-11-25 已从观测面与 forward 的 catalog 正则里移除，请求改为逐字节透传。`src/activation/native-contract.cjs` 的 LS 标记表**不跟着改**——那是探测 Devin 二进制用的，不是我们的兼容面。
 
 ## 契约卷移入的实测片段（2026-11-27 自 catalog-and-picker.md 逐字搬移）
 

@@ -4,8 +4,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { parseLogLines, aggregateLog, evaluateLog, evaluateContractCache, compareTrees, verdictOf } =
+const { parseLogLines, aggregateLog, evaluateLog, evaluateLiveTraffic, evaluateContractCache, compareTrees, verdictOf } =
   require('../scripts/verify-install.cjs');
+const { PROBE_VERSION } = require('../src/activation/native-contract.cjs');
 
 const NOW = Date.parse('2026-11-09T12:00:00Z');
 const line = (time, event, extra = {}) => JSON.stringify({ time, event, ...extra, secret: 'x' });
@@ -93,15 +94,80 @@ test('replay reasons aggregate by count from the real object shape, and never be
     'reason counts must never collapse into an "[object Object]" key');
 });
 
+const LIVE_RUNTIME = { level: 'PASS', data: { instanceId: 'current', startedAt: '2026-11-09T11:00:00Z' } };
+const since = value => Date.parse(value);
+
+test('live traffic: only old-tagged and untagged completions do not qualify as current BYOK traffic', () => {
+  const events = parseLogLines([
+    line('2026-11-09T11:10:00Z', 'chat-complete', { status: 200, instanceId: 'old' }),
+    line('2026-11-09T11:20:00Z', 'chat-complete', { status: 200 }),
+  ].join('\n'), 24, NOW);
+  const verdict = evaluateLiveTraffic(events, LIVE_RUNTIME, { requireLive: 'byok' });
+  assert.equal(verdict.level, 'FAIL');
+  assert.deepEqual(verdict.data, { observed: 0, completed: 0, failed: 0 });
+});
+
+test('live traffic: a current tagged success after the cutoff passes strict BYOK but not strict Fusion', () => {
+  const events = parseLogLines([
+    line('2026-11-09T11:30:00Z', 'chat-complete', { status: 200, instanceId: 'current' }),
+  ].join('\n'), 24, NOW);
+  const options = { requireLive: 'byok', since: since('2026-11-09T11:20:00Z') };
+  const byok = evaluateLiveTraffic(events, LIVE_RUNTIME, options);
+  assert.equal(byok.level, 'PASS');
+  assert.equal(byok.data.completed, 1);
+  const fusion = evaluateLiveTraffic(events, LIVE_RUNTIME, { ...options, requireLive: 'fusion' });
+  assert.equal(fusion.level, 'FAIL');
+  assert.equal(fusion.data.completed, 1);
+});
+
+test('live traffic: a cutoff after the success excludes it', () => {
+  const events = parseLogLines([
+    line('2026-11-09T11:30:00Z', 'chat-complete', { status: 200, instanceId: 'current' }),
+  ].join('\n'), 24, NOW);
+  const verdict = evaluateLiveTraffic(events, LIVE_RUNTIME,
+    { requireLive: 'byok', since: since('2026-11-09T11:40:00Z') });
+  assert.equal(verdict.level, 'FAIL');
+  assert.deepEqual(verdict.data, { observed: 0, completed: 0, failed: 0 });
+});
+
+test('live traffic: a current tagged chat-error after a tagged 200 warns by default and fails strict mode', () => {
+  const events = parseLogLines([
+    line('2026-11-09T11:10:00Z', 'chat-complete', { status: 200, instanceId: 'current' }),
+    line('2026-11-09T11:20:00Z', 'chat-error', { instanceId: 'current' }),
+  ].join('\n'), 24, NOW);
+  const relaxed = evaluateLiveTraffic(events, LIVE_RUNTIME);
+  assert.equal(relaxed.level, 'WARN');
+  assert.equal(relaxed.data.completed, 1);
+  assert.equal(relaxed.data.failed, 1);
+  const strict = evaluateLiveTraffic(events, LIVE_RUNTIME, { requireLive: 'byok' });
+  assert.equal(strict.level, 'FAIL');
+  assert.equal(strict.data.failed, 1);
+});
+
+test('live traffic: a WARN runtime verdict never qualifies traffic', () => {
+  const events = parseLogLines([
+    line('2026-11-09T11:30:00Z', 'chat-complete', { status: 200, instanceId: 'current' }),
+  ].join('\n'), 24, NOW);
+  const runtime = { ...LIVE_RUNTIME, level: 'WARN' };
+  const relaxed = evaluateLiveTraffic(events, runtime);
+  assert.equal(relaxed.level, 'INFO');
+  assert.deepEqual(relaxed.data, { observed: 0, completed: 0, failed: 0 });
+  const strict = evaluateLiveTraffic(events, runtime, { requireLive: 'byok' });
+  assert.equal(strict.level, 'FAIL');
+  assert.equal(strict.data.completed, 0);
+});
+
 test('a stale contract cache fails; a fresh ok cache passes', () => {
   const stale = evaluateContractCache({ appVersion: '3.12.17', status: 'ok', missing: {} }, '3.12.32');
   assert.equal(stale[0].level, 'FAIL');
   assert.match(stale[0].message, /stale:契约缓存在 3\.12\.17,本体已 3\.12\.32;重载 Devin 后复验/);
-  const fresh = evaluateContractCache({ appVersion: '3.12.32', status: 'ok', missing: {} }, '3.12.32');
+  const fresh = evaluateContractCache({ appVersion: '3.12.32', status: 'ok', missing: {}, probe: PROBE_VERSION }, '3.12.32');
   assert.equal(fresh[0].level, 'PASS');
   assert.equal(evaluateContractCache(null, '3.12.32')[0].level, 'FAIL');
-  const drift = evaluateContractCache({ appVersion: '3.12.32', status: 'ok', missing: { ls: ['X'] } }, '3.12.32');
+  const drift = evaluateContractCache({ appVersion: '3.12.32', status: 'ok', missing: { ls: ['X'] }, probe: PROBE_VERSION }, '3.12.32');
   assert.equal(drift[0].level, 'FAIL');
+  const oldProbe = evaluateContractCache({ appVersion: '3.12.32', status: 'ok', missing: {}, probe: PROBE_VERSION - 1 }, '3.12.32');
+  assert.equal(oldProbe[0].level, 'FAIL');
   const noVersion = evaluateContractCache({ appVersion: '3.12.32', status: 'ok', missing: {} }, null);
   assert.equal(noVersion[0].level, 'FAIL');
   assert.match(noVersion[0].message, /无法取得本体版本/);

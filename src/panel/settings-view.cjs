@@ -276,7 +276,7 @@ function createSettingsView(ui) {
     }
     const contract = state().nativeContract;
     if (contract && contract.status === 'drift') {
-      const ARTIFACT_NAMES = { cli: 'CLI', ls: 'LS', desktop: t('settings.contract.desktop'), acp: t('settings.contract.acp'),
+      const ARTIFACT_NAMES = { cli: 'CLI', desktop: t('settings.contract.desktop'), acp: t('settings.contract.acp'),
         exthost: t('settings.contract.exthost') };
       const MARKER_NAMES = { 'artifact-missing': t('settings.contract.missingFile'), 'too-large': t('settings.contract.tooLarge') };
       const missing = Object.entries(contract.missing || {}).map(([artifact, markers]) =>
