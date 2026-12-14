@@ -20,7 +20,8 @@ const TEST_FILES = ['test/installed-acp.test.cjs', 'test/goal-idle-regression.te
   'test/catalog-augment.test.cjs', 'test/native-models-sync.test.cjs'];
 const LOG_FIELDS = new Set(['event', 'time', 'model', 'status', 'rpc', 'models', 'matrix',
   'beforeOwn', 'afterOwn', 'mismatch', 'unparsable', 'oversize', 'reasons', 'name',
-  'declaredCount', 'phase', 'instanceId']);
+  'declaredCount', 'phase', 'instanceId', 'path', 'lead', 'sidekick', 'durationMs']);
+const NATIVE_CHAT_KEYS = new Set(['event', 'time', 'instanceId', 'rpc', 'status', 'durationMs']);
 
 // ---------- pure functions (unit-testable) ----------
 
@@ -34,6 +35,8 @@ function parseLogLines(text, hours, now) {
     if (!record || typeof record.time !== 'string') continue;
     const at = Date.parse(record.time);
     if (!Number.isFinite(at) || at < cutoff || at > now) continue;
+    // Validate the raw census shape before projection can erase extra keys.
+    if (record.event === 'native-chat' && !validNativeChat(record)) continue;
     const projected = {};
     for (const key of LOG_FIELDS) if (key in record) projected[key] = record[key];
     events.push(projected);
@@ -41,9 +44,22 @@ function parseLogLines(text, hours, now) {
   return events;
 }
 
+function validNativeChat(event) {
+  const keys = Object.keys(event);
+  return event.event === 'native-chat' && keys.length === NATIVE_CHAT_KEYS.size &&
+    keys.every(key => NATIVE_CHAT_KEYS.has(key)) &&
+    typeof event.time === 'string' &&
+    typeof event.instanceId === 'string' && event.instanceId.length > 0 &&
+    event.rpc === 'GetChatMessage' &&
+    Number.isInteger(event.status) && event.status >= 100 && event.status <= 599 &&
+    Number.isInteger(event.durationMs) && event.durationMs >= 0 && event.durationMs <= 3600000;
+}
+
 function aggregateLog(events) {
-  const chatStatus = {}, chatModel = {};
+  const chatStatus = {}, chatModel = {}, nativeChatStatus = {};
   let requestErrors = 0, chatErrors = 0, replayFailed = 0, forwardTimeouts = 0, forwardFailed = 0, unparsable = 0;
+  // Keep the JSON field name: this counts complete responses, not HTTP successes.
+  let nativeChatOk = 0;
   const replayReasons = {}, toolNames = [], forwardFailedPhases = [];
   let lastCatalog = null;
   for (const e of events) {
@@ -71,12 +87,18 @@ function aggregateLog(events) {
         forwardFailed++;
         if (typeof e.phase === 'string' && !forwardFailedPhases.includes(e.phase)) forwardFailedPhases.push(e.phase);
         break;
+      case 'native-chat':
+        if (!validNativeChat(e)) break;
+        nativeChatOk++;
+        nativeChatStatus[String(e.status)] = (nativeChatStatus[String(e.status)] || 0) + 1;
+        break;
     }
     if (e.unparsable) unparsable++;
   }
   const chatTotal = Object.values(chatStatus).reduce((a, b) => a + b, 0);
   return { total: events.length, chatTotal, chatStatus, chatModel, requestErrors, chatErrors,
-    replayFailed, replayReasons, toolNames, forwardTimeouts, forwardFailed, forwardFailedPhases, lastCatalog, unparsable };
+    replayFailed, replayReasons, toolNames, forwardTimeouts, forwardFailed, forwardFailedPhases, lastCatalog, unparsable,
+    nativeChatOk, nativeChatStatus };
 }
 
 function evaluateLog(agg) {
@@ -95,6 +117,7 @@ function evaluateLog(agg) {
     const phases = agg.forwardFailedPhases.length ? `（${agg.forwardFailedPhases.slice(0, 3).join('/')}）` : '';
     infos.push(`forward-failed × ${agg.forwardFailed}${phases}`);
   }
+  if (agg.nativeChatOk) infos.push(`native-chat × ${agg.nativeChatOk}(状态 ${JSON.stringify(agg.nativeChatStatus)})`);
   const warns = [];
   const nonOk = Object.fromEntries(Object.entries(agg.chatStatus).filter(([k]) => k !== '200'));
   if (Object.keys(nonOk).length) warns.push(`chat-complete 非 200: ${JSON.stringify(nonOk)}`);
@@ -110,13 +133,28 @@ function evaluateLiveTraffic(events, runtimeVerdict, { requireLive, since } = {}
   const verified = runtimeVerdict?.level === 'PASS' && instanceId && Number.isFinite(start);
   const active = verified ? events.filter(event =>
     event.instanceId === instanceId && Date.parse(event.time) >= Math.max(start, since ?? start)) : [];
-  const result = { observed: active.length, completed: 0, failed: 0 };
+  const fusionEvents = active.filter(event => event.event === 'assignment-fusion' &&
+    ['emitted', 'locked-redirect', 'uid-split'].includes(event.path) &&
+    ['byok', 'native'].includes(event.lead) && ['byok', 'native'].includes(event.sidekick));
+  const lastFusion = fusionEvents.at(-1);
+  const result = { observed: active.length, completed: 0, failed: 0,
+    fusionAssignments: fusionEvents.length,
+    lastFusionComposition: lastFusion ? { path: lastFusion.path, lead: lastFusion.lead, sidekick: lastFusion.sidekick } : null,
+    nativeChatCompletions: 0 };
   for (const event of active) {
     if (event.event === 'chat-complete' && event.status === 200) result.completed++;
     else if (event.event === 'chat-complete' || event.event === 'chat-error' || event.event === 'request-error') result.failed++;
+    if (validNativeChat(event)) result.nativeChatCompletions++;
   }
   if (result.failed) return { level: requireLive ? 'FAIL' : 'WARN', message: '当前 backend 观察窗存在推理或请求失败', data: result };
-  if (requireLive === 'fusion') return { level: 'FAIL', message: '缺少同一观察窗内的 Fusion Lead 与 Sidekick 执行关联证据', data: result };
+  if (requireLive === 'fusion') {
+    if (!result.fusionAssignments) {
+      const suffix = result.nativeChatCompletions ? `，原生 Chat 完整响应 ${result.nativeChatCompletions} 次` : '';
+      return { level: 'FAIL', message: `当前实例未观察到 Fusion 组合解析${suffix}`, data: result };
+    }
+    const composition = result.lastFusionComposition;
+    return { level: 'FAIL', message: `已观察到组合解析(lead=${composition.lead} sidekick=${composition.sidekick})，缺少角色执行证据，原生 Chat 完整响应 ${result.nativeChatCompletions} 次`, data: result };
+  }
   if (!result.completed) return { level: requireLive ? 'FAIL' : 'INFO',
     message: verified ? '当前 backend 观察窗未证实 BYOK 完成' : '无法核验当前 backend 观察窗', data: result };
   return { level: requireLive ? 'PASS' : 'INFO', message: '当前 backend 观察窗已证实 BYOK 完成（不证明 Fusion 角色或模型切换）', data: result };

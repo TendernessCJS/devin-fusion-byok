@@ -8,6 +8,7 @@ const { forward, collect } = require('../src/runtime/forward.cjs');
 const { buildCatalog } = require('../src/catalog.cjs');
 const wire = require('../src/protocol/wire.cjs');
 const LS = '/exa.language_server_pb.LanguageServerService/';
+const CHAT = '/exa.api_server_pb.ApiServerService/GetChatMessage';
 const catalog = buildCatalog({ providers: [{ id: 'test', name: 'Test', models: [{ id: 'test-model', label: 'Test model' }] }] });
 
 async function listen(handler) {
@@ -1284,4 +1285,86 @@ test('a timeout logs forward-timeout only and never forward-failed', async t => 
   assert.equal(events.filter(([event]) => event === 'forward-timeout').length, 1);
   assert.deepEqual(events.filter(([event]) => event === 'forward-failed'), [],
     'the timeout line is the single failure record for the request');
+});
+
+test('a completed GetChatMessage passthrough emits exactly one fixed-shape native-chat census', async t => {
+  const events = [];
+  const native = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/connect+proto' });
+    res.end(Buffer.from([1, 2, 3]));
+  });
+  t.after(() => native.close());
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]) });
+  t.after(() => forwarder.close());
+  const response = await request(forwarder.port, CHAT);
+  assert.equal(response.status, 200);
+  await until(() => events.some(([event]) => event === 'native-chat'), 3000, 'the completed upstream emits its census');
+  const entries = events.filter(([event]) => event === 'native-chat');
+  assert.equal(entries.length, 1);
+  assert.deepEqual(Object.keys(entries[0][1]), ['rpc', 'status', 'durationMs']);
+  assert.equal(entries[0][1].rpc, 'GetChatMessage');
+  assert.equal(entries[0][1].status, 200);
+  assert.ok(Number.isInteger(entries[0][1].durationMs));
+  assert.ok(entries[0][1].durationMs >= 0 && entries[0][1].durationMs <= 3600000);
+});
+
+test('catalog and non-chat RPCs never emit native-chat', async t => {
+  const events = [];
+  let upstreamClosed = 0;
+  const native = await listen((req, res) => {
+    res.on('close', () => { upstreamClosed++; });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ clientModelConfigs: [] }));
+  });
+  t.after(() => native.close());
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]) });
+  t.after(() => forwarder.close());
+  await request(forwarder.port, LS + 'GetCliModelConfigs');
+  await request(forwarder.port, LS + 'Heartbeat');
+  await until(() => upstreamClosed === 2, 3000, 'both upstream responses closed');
+  assert.deepEqual(events.filter(([event]) => event === 'native-chat'), []);
+});
+
+test('an upstream drop after piped GetChatMessage headers logs forward-failed and no native-chat', async t => {
+  const events = [];
+  const native = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/connect+proto' });
+    res.write(Buffer.from([1, 2, 3]));
+    setTimeout(() => res.socket.destroy(), 20);
+  });
+  t.after(() => native.close());
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]),
+    timeouts: { connectMs: 5000, firstResponseMs: 5000, idleMs: 5000 } });
+  t.after(() => forwarder.close());
+  const outcome = await settleWithin(request(forwarder.port, CHAT));
+  assert.ok(outcome.error, 'the client receives a stream error before the test deadline');
+  const failures = events.filter(([event]) => event === 'forward-failed');
+  assert.equal(failures.length, 1);
+  assert.equal(failures[0][1].phase, 'stream');
+  assert.equal(failures[0][1].rpc, 'GetChatMessage');
+  assert.deepEqual(events.filter(([event]) => event === 'native-chat'), []);
+});
+
+test('a client close before the upstream ends emits no native-chat', async t => {
+  const events = [];
+  let upstreamSawClose = false;
+  const native = await listen((req, res) => {
+    res.socket.on('close', () => { upstreamSawClose = true; });
+    res.writeHead(200, { 'content-type': 'application/connect+proto' });
+    res.write('start');
+    const interval = setInterval(() => res.write('more'), 20);
+    res.on('close', () => clearInterval(interval));
+  });
+  t.after(() => native.close());
+  const forwarder = await serveForward(native.port, { getCatalog: () => catalog, log: (event, data) => events.push([event, data]) });
+  t.after(() => forwarder.close());
+  const client = http.request({ hostname: '127.0.0.1', port: forwarder.port, method: 'POST', path: CHAT }, response => {
+    response.on('data', () => {});
+    response.once('data', () => client.destroy());
+  });
+  client.on('error', () => {});
+  client.end();
+  await until(() => upstreamSawClose, 3000, 'the client cancellation reaches the upstream');
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.deepEqual(events.filter(([event]) => event === 'native-chat'), []);
 });

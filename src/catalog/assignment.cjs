@@ -16,12 +16,13 @@ function assignmentUid(data, format, field, camel, snake) {
   return values[0]?.value.toString('utf8') || '';
 }
 
-function resolveAssignment(data, format = {}, catalog, lockedFusionUids) {
+function resolveAssignment(data, format = {}, catalog, lockedFusionUids, observe) {
   try {
     const router = assignmentUid(data, format, 2, 'modelRouterUid', 'model_router_uid');
     const leadRouter = assignmentUid(data, format, 6, 'fusionLeadRouterUid', 'fusion_lead_router_uid');
     const uid = leadRouter || router;
-    let fusion = has(catalog?.fusions, uid) ? catalog.fusions[uid] : null;
+    const emitted = has(catalog?.fusions, uid);
+    let fusion = emitted ? catalog.fusions[uid] : null;
     let redirected = false;
     // A locked official Fusion selection (free account) falls back to the
     // configured combination; enabled official entries keep their native path.
@@ -79,6 +80,10 @@ function resolveAssignment(data, format = {}, catalog, lockedFusionUids) {
     const result = format.json === true ? { assignment: { modelUid, harnessUids } }
       : m(1, concat([s(2, modelUid), ...harnessUids.map(harness => s(3, harness))]));
     if (redirected) Object.defineProperty(result, 'redirectedFrom', { value: uid });
+    const path = redirected === true ? 'locked-redirect' : emitted ? 'emitted' : 'uid-split';
+    if (typeof observe === 'function') {
+      try { observe(Object.freeze({ path, lead: fusion.leadNative ? 'native' : 'byok', sidekick: fusion.sidekickNative ? 'native' : 'byok' })); } catch { /* observation must not affect resolution */ }
+    }
     return result;
   } catch { return null; }
 }

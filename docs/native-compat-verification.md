@@ -36,7 +36,7 @@ npm run verify -- --with-tests    # 追加窄测（含从当前 bundle 抽取 AC
 npm run verify -- --with-tests --require-live=byok --since='2026-12-11T13:09:00Z'
 ```
 
-`--require-live=fusion` 在缺少单独证明的 Lead/Sidekick 角色关联证据时会失败。退出码：`FAIL` → 1；仅 `WARN` → 0；`ok` → 0；用法错误 → 2。`--json` 给出同结构的机器可读结果。
+`--require-live=fusion` 在缺少单独证明的 Lead/Sidekick 角色关联证据时会失败。`native-chat` 统计透传原生 Chat 的完整上游响应（含非 2xx），不代表推理成功，也不能归因到角色或会话。退出码：`FAIL` → 1；仅 `WARN` → 0；`ok` → 0；用法错误 → 2。`--json` 给出同结构的机器可读结果。
 
 判定口径不随版本调整：`state-envelope-replay-failed`、`tool-name-unknown`、`forward-timeout` 固定为 INFO——回放未命中是回退而非错误，后两者不阻断请求，把稳态升级成 WARN 只会制造假故障（`test/verify-install.test.cjs` 守着这条映射）。
 

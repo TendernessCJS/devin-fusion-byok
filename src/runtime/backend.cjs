@@ -326,7 +326,10 @@ async function startBackend({ root, port = PORT, log: writeLog = () => {}, drain
     const target = new URL(upstreamOrigin + rpc + incoming.search);
     // Forwarded traffic shares the process log; the client port lets each event
     // be traced back to the connecting process afterwards (lsof -i TCP:<port>).
-    const forwardLog = (event, fields) => log(event, { ...fields, peerPort: request.socket?.remotePort });
+    // `native-chat` is exempt: its envelope is pinned to rpc/status/durationMs.
+    const forwardLog = (event, fields) => log(event, event === 'native-chat'
+      ? fields
+      : { ...fields, peerPort: request.socket?.remotePort });
     // Snapshot the policy per request: a mid-flight control push must not
     // retarget this request, and the request keeps its snapshot to the end.
     const policy = proxyPolicy;
@@ -354,7 +357,7 @@ async function startBackend({ root, port = PORT, log: writeLog = () => {}, drain
         };
         const unknown = unknownAssignFields();
         if (unknown.length) log('assignment-request-unknown', { fields: unknown });
-        const resolved = resolveAssignment(format.data, format, catalog, lockedFusion);
+        const resolved = resolveAssignment(format.data, format, catalog, lockedFusion, meta => log('assignment-fusion', meta));
         if (resolved) {
           const output = wire.encode(resolved, { ...format, gzip: false, compressed: false });
           response.writeHead(200, { 'content-type': format.type, 'content-length': output.length, 'connect-protocol-version': '1' });

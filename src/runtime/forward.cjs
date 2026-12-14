@@ -45,12 +45,14 @@ const CATALOG = /^\/exa\.(?:language_server_pb\.LanguageServerService|api_server
 // remains an explicit override for injected timeouts. connect/headers stay fast.
 const TEAM_SETTINGS_RPC = '/exa.seat_management_pb.SeatManagementService/GetCliTeamSettings';
 const STREAMING_RPC = /\/exa\.[a-z_]+\.[A-Za-z]+Service\/(?:Stream[A-Za-z]*|HandleStreaming[A-Za-z]*)$/;
+const CHAT_RPC = /^\/exa\.[a-z_]+\.[A-Za-z]+Service\/GetChatMessage$/;
 async function collect(stream, limit = 64 * 1024 * 1024) {
   const chunks = []; let length = 0;
   for await (const chunk of stream) { length += chunk.length; if (length > limit) throw new Error('Message too large'); chunks.push(chunk); }
   return Buffer.concat(chunks, length);
 }
 function forward(request, response, target, { body, rpc = target.pathname, getCatalog, log = () => {}, onFusionStatus, onNativeModels, onAllowedUids, onEmitted, timeouts = {}, proxy } = {}) {
+  const startedAt = Date.now();
   const limits = { connect: 10000, headers: 120000, body: 120000 };
   for (const [key, name] of [[timeouts.connectMs, 'connect'], [timeouts.firstResponseMs, 'headers'], [timeouts.idleMs, 'body']]) {
     if (Number.isInteger(key) && key > 0 && key <= 2147483647) limits[name] = key;
@@ -177,7 +179,22 @@ function forward(request, response, target, { body, rpc = target.pathname, getCa
     response.on('finish', onFinish);
     upstream.on('error', failOnError);
     upstream.on('aborted', fail);
-    upstream.on('close', () => { upstreamDone(); if (!upstream.complete) fail(); });
+    upstream.on('close', () => {
+      upstreamDone();
+      if (!upstream.complete) fail();
+      // Census line for the passthrough path: no model, session or content,
+      // and `upstream.complete` is what keeps the outcome to one line per request.
+      if (CHAT_RPC.test(rpc) && upstream.complete && !failed &&
+        Number.isInteger(upstream.statusCode) && upstream.statusCode >= 100 && upstream.statusCode <= 599) {
+        try {
+          log('native-chat', {
+            rpc: 'GetChatMessage',
+            status: upstream.statusCode,
+            durationMs: Math.min(Math.max(0, Math.round(Date.now() - startedAt)), 3600000),
+          });
+        } catch {}
+      }
+    });
     if (!CATALOG.test(rpc) || upstream.statusCode !== 200 || !getCatalog) {
       if (allowedTarget) notifyAllowed(null);
       response.writeHead(upstream.statusCode, { ...upstream.headers }); upstream.pipe(response); return;

@@ -208,6 +208,38 @@ test('forwarded catalog logs carry the client peer port', async t => {
   assert.equal(entries.at(-1).peerPort, localPort, 'peerPort identifies the connecting client socket');
 });
 
+test('native-chat census logs omit peerPort even on a live client socket', async t => {
+  const f = await fixture(t);
+  // The same request emits a `catalog` line as the positive control: it must still
+  // carry peerPort, which proves the socket was live when the census line was written.
+  f.setForwardHook((req, options) => {
+    if (req.url !== API + 'GetChatMessage') return;
+    options.log('catalog', { rpc: 'GetChatMessage' });
+    options.log('native-chat', { rpc: 'GetChatMessage', status: 200, durationMs: 1 });
+  });
+  let localPort;
+  await new Promise((resolve, reject) => {
+    const req = http.request(f.base + API + 'GetChatMessage', { method: 'POST', headers: { 'content-type': 'application/json' } }, res => {
+      res.resume();
+      res.on('end', resolve);
+    });
+    req.on('socket', socket => {
+      if (!socket.connecting) localPort = socket.localPort;
+      else socket.once('connect', () => { localPort = socket.localPort; });
+    });
+    req.on('error', reject);
+    req.end(JSON.stringify({ modelUid: 'swe-2-max', messages: [] }));
+  });
+  assert.ok(Number.isInteger(localPort), 'the fixture used a connected client socket');
+  const control = f.logs.find(([event]) => event === 'catalog');
+  assert.equal(control?.[1]?.peerPort, localPort, 'the control line proves the socket was live at log time');
+  const logged = f.logs.find(([event]) => event === 'native-chat');
+  assert.ok(logged, 'the passthrough produced a native-chat census line');
+  const entry = { time: new Date().toISOString(), event: logged[0], ...logged[1], instanceId: logged[2] };
+  assert.deepEqual(Object.keys(entry).sort(), ['durationMs', 'event', 'instanceId', 'rpc', 'status', 'time']);
+  assert.equal('peerPort' in entry, false);
+});
+
 test('disabled configuration forwards even an otherwise valid custom model to the native backend', async t => {
   const f = await fixture(t);
   const modelUid = Object.keys(buildCatalog(f.config).routes)[0];
@@ -296,6 +328,32 @@ test('a catalog observation enables AssignModel with the native Sidekick exact h
   const data = JSON.parse(await resolved.text());
   assert.equal(data.assignment.modelUid, 'swe-2-max');
   assert.deepEqual(data.assignment.harnessUids, ['swe-1p5', 'other-harness']);
+});
+
+test('AssignModel fusion observation logs fixed enums without raw uids', async t => {
+  const f = await fixture(t);
+  const observed = [
+    { uid: 'swe-2-max', label: 'SWE-2 Max', disabled: false, isModelRouter: false, harnessUids: ['swe-1p5'] },
+    { uid: 'fusion-lead-a-sidekick-swe-2-max', label: 'F', disabled: false, isModelRouter: true, harnessUids: ['fusion'], sidekickDimension: { order: 3, name: 'SWE-2 Max' } },
+  ];
+  const fusion = Object.values(buildCatalog(f.config, observed).fusions).find(entry => entry.sidekickUid === 'swe-2-max');
+  assert.ok(fusion);
+  f.setNatives(observed);
+  await fetch(f.base + API + 'GetCliModelConfigs', { method: 'POST', body: 'native' });
+  const post = body => fetch(f.base + API + 'AssignModel', { method: 'POST',
+    headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const resolved = await post({ modelRouterUid: fusion.uid });
+  assert.equal(resolved.status, 200);
+  const events = f.logs.filter(([event]) => event === 'assignment-fusion');
+  assert.equal(events.length, 1, 'a successful fusion resolution reports exactly one fixed-enum event');
+  assert.deepEqual({ ...events[0][1] }, { path: 'emitted', lead: 'byok', sidekick: 'native' });
+  const serialized = JSON.stringify(events[0][1]);
+  for (const uid of [fusion.uid, fusion.leadUid, fusion.sidekickUid]) {
+    assert.equal(serialized.includes(uid), false, 'the observation never serializes a raw uid');
+  }
+  await post({ modelRouterUid: 'swe-2-max' });
+  assert.equal(f.logs.filter(([event]) => event === 'assignment-fusion').length, 1,
+    'a non-fusion assignment does not report fusion composition');
 });
 
 test('a saved native Sidekick preference alone never grants capability without observation', async t => {

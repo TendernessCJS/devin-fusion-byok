@@ -10,6 +10,9 @@ const { PROBE_VERSION } = require('../src/activation/native-contract.cjs');
 
 const NOW = Date.parse('2026-11-09T12:00:00Z');
 const line = (time, event, extra = {}) => JSON.stringify({ time, event, ...extra, secret: 'x' });
+const nativeChatLine = (time, extra = {}) => JSON.stringify({
+  time, event: 'native-chat', instanceId: 'current', rpc: 'GetChatMessage', status: 200, durationMs: 10, ...extra,
+});
 
 const SAMPLE = [
   line('2026-11-09T11:00:00Z', 'chat-complete', { status: 200, model: 'm1' }),
@@ -104,7 +107,7 @@ test('live traffic: only old-tagged and untagged completions do not qualify as c
   ].join('\n'), 24, NOW);
   const verdict = evaluateLiveTraffic(events, LIVE_RUNTIME, { requireLive: 'byok' });
   assert.equal(verdict.level, 'FAIL');
-  assert.deepEqual(verdict.data, { observed: 0, completed: 0, failed: 0 });
+  assert.deepEqual(verdict.data, { observed: 0, completed: 0, failed: 0, fusionAssignments: 0, lastFusionComposition: null, nativeChatCompletions: 0 });
 });
 
 test('live traffic: a current tagged success after the cutoff passes strict BYOK but not strict Fusion', () => {
@@ -117,7 +120,78 @@ test('live traffic: a current tagged success after the cutoff passes strict BYOK
   assert.equal(byok.data.completed, 1);
   const fusion = evaluateLiveTraffic(events, LIVE_RUNTIME, { ...options, requireLive: 'fusion' });
   assert.equal(fusion.level, 'FAIL');
+  assert.equal(fusion.message, '当前实例未观察到 Fusion 组合解析');
   assert.equal(fusion.data.completed, 1);
+});
+
+test('live traffic: only valid current Fusion composition in the observation window counts and cannot pass strict Fusion', () => {
+  const composition = { path: 'emitted', lead: 'byok', sidekick: 'native' };
+  const events = parseLogLines([
+    line('2026-11-09T11:10:00Z', 'assignment-fusion', { ...composition, instanceId: 'current' }),
+    line('2026-11-09T11:23:00Z', 'assignment-fusion', { ...composition, instanceId: 'old' }),
+    line('2026-11-09T11:24:00Z', 'assignment-fusion', composition),
+    line('2026-11-09T11:26:00Z', 'assignment-fusion', { ...composition, instanceId: 'current' }),
+    line('2026-11-09T11:27:00Z', 'assignment-fusion', { ...composition, instanceId: 'current', sidekick: 'not-an-enum' }),
+    line('2026-11-09T11:30:00Z', 'chat-complete', { status: 200, instanceId: 'current' }),
+  ].join('\n'), 24, NOW);
+  const options = { since: since('2026-11-09T11:20:00Z') };
+  const fusion = evaluateLiveTraffic(events, LIVE_RUNTIME, { ...options, requireLive: 'fusion' });
+  assert.equal(fusion.level, 'FAIL');
+  assert.equal(fusion.message, '已观察到组合解析(lead=byok sidekick=native)，缺少角色执行证据，原生 Chat 完整响应 0 次');
+  assert.equal(fusion.data.fusionAssignments, 1);
+  assert.deepEqual(fusion.data.lastFusionComposition, composition);
+  assert.equal(evaluateLiveTraffic(events, LIVE_RUNTIME, { ...options, requireLive: 'byok' }).level, 'PASS');
+});
+
+test('a complete native-chat HTTP 503 counts as a response but never passes strict Fusion', () => {
+  const events = parseLogLines([
+    nativeChatLine('2026-11-09T11:30:00Z', { status: 503, durationMs: 123 }),
+  ].join('\n'), 24, NOW);
+  const verdict = evaluateLiveTraffic(events, LIVE_RUNTIME,
+    { requireLive: 'fusion', since: since('2026-11-09T11:20:00Z') });
+  assert.equal(verdict.level, 'FAIL');
+  assert.equal(verdict.message, '当前实例未观察到 Fusion 组合解析，原生 Chat 完整响应 1 次');
+  assert.equal(verdict.data.nativeChatCompletions, 1);
+  assert.equal(verdict.data.fusionAssignments, 0);
+  assert.deepEqual(aggregateLog(events).nativeChatStatus, { '503': 1 });
+});
+
+test('invalid native-chat payloads are ignored and never echoed', () => {
+  const events = parseLogLines([
+    nativeChatLine('2026-11-09T11:21:00Z', { model: 'hostile-extra' }),
+    nativeChatLine('2026-11-09T11:22:00Z', { status: '200' }),
+    nativeChatLine('2026-11-09T11:23:00Z', { durationMs: -1 }),
+    nativeChatLine('2026-11-09T11:24:00Z', { durationMs: 3600001 }),
+    nativeChatLine('2026-11-09T11:25:00Z', { rpc: 'GetChatMessageForSite' }),
+    nativeChatLine('2026-11-09T11:26:00Z', { peerPort: 12345 }),
+    nativeChatLine('2026-11-09T11:27:00Z', { instanceId: undefined }),
+    nativeChatLine('2026-11-09T11:28:00Z', { instanceId: '' }),
+  ].join('\n'), 24, NOW);
+  assert.deepEqual(events, []);
+  const agg = aggregateLog(events);
+  assert.equal(agg.nativeChatOk, 0);
+  assert.deepEqual(agg.nativeChatStatus, {});
+  assert.ok(!evaluateLog(agg).infos.some(message => message.startsWith('native-chat')));
+  const verdict = evaluateLiveTraffic(events, LIVE_RUNTIME,
+    { requireLive: 'fusion', since: since('2026-11-09T11:20:00Z') });
+  assert.equal(verdict.level, 'FAIL');
+  assert.equal(verdict.message, '当前实例未观察到 Fusion 组合解析');
+  assert.equal(verdict.data.nativeChatCompletions, 0);
+  const rendered = JSON.stringify({ agg, verdict });
+  assert.ok(!rendered.includes('hostile-extra'));
+  assert.ok(!rendered.includes('GetChatMessageForSite'));
+});
+
+test('the native-chat log line is INFO-only and never changes the verdict', () => {
+  const agg = aggregateLog(parseLogLines([
+    line('2026-11-09T11:00:00Z', 'chat-complete', { status: 200 }),
+    line('2026-11-09T11:20:00Z', 'catalog', { rpc: 'GetUserStatus', models: 1, matrix: 1, beforeOwn: 0, afterOwn: 1 }),
+    nativeChatLine('2026-11-09T11:30:00Z', { durationMs: 0 }),
+  ].join('\n'), 24, NOW));
+  const { infos, warns } = evaluateLog(agg);
+  assert.deepEqual(infos, ['native-chat × 1(状态 {"200":1})']);
+  assert.deepEqual(warns, []);
+  assert.equal(verdictOf([{ level: 'INFO' }, { level: 'PASS' }]), 'ok');
 });
 
 test('live traffic: a cutoff after the success excludes it', () => {
@@ -127,7 +201,7 @@ test('live traffic: a cutoff after the success excludes it', () => {
   const verdict = evaluateLiveTraffic(events, LIVE_RUNTIME,
     { requireLive: 'byok', since: since('2026-11-09T11:40:00Z') });
   assert.equal(verdict.level, 'FAIL');
-  assert.deepEqual(verdict.data, { observed: 0, completed: 0, failed: 0 });
+  assert.deepEqual(verdict.data, { observed: 0, completed: 0, failed: 0, fusionAssignments: 0, lastFusionComposition: null, nativeChatCompletions: 0 });
 });
 
 test('live traffic: a current tagged chat-error after a tagged 200 warns by default and fails strict mode', () => {
@@ -151,7 +225,7 @@ test('live traffic: a WARN runtime verdict never qualifies traffic', () => {
   const runtime = { ...LIVE_RUNTIME, level: 'WARN' };
   const relaxed = evaluateLiveTraffic(events, runtime);
   assert.equal(relaxed.level, 'INFO');
-  assert.deepEqual(relaxed.data, { observed: 0, completed: 0, failed: 0 });
+  assert.deepEqual(relaxed.data, { observed: 0, completed: 0, failed: 0, fusionAssignments: 0, lastFusionComposition: null, nativeChatCompletions: 0 });
   const strict = evaluateLiveTraffic(events, runtime, { requireLive: 'byok' });
   assert.equal(strict.level, 'FAIL');
   assert.equal(strict.data.completed, 0);
