@@ -9,11 +9,15 @@ A Devin user extension that brings your own model APIs (BYOK) into Devin's nativ
 - Does not modify the Devin app, needs no re-signing, and installs no certificates or system proxy.
 - Supports three API formats: OpenAI Responses, OpenAI Chat Completions and Anthropic Messages.
 - Third-party models can be used on their own; once enabled for a Fusion role, they can also be combined with other third-party or official models and picked directly in the Fusion card of Devin's model picker.
-- **Supports only Devin 3.17.16 or later on macOS**: older versions are explicitly not activated, and no compatibility is assured for future versions until re-verified.
+- **Supports only Devin 3.17.16 or later on macOS**: older Devin versions are explicitly not activated; they should stay on a prior compatible extension version and must not one-click install 1.0.0. No compatibility is assured for future versions until re-verified.
 
 This page covers installing, getting started and uninstalling. The full documentation is in Chinese in [README.md](README.md).
 
 ## Install
+
+1.0.0 requires Devin 3.17.16+ on macOS. An existing 0.8.0 installation that already uses the current storage format does not need to reset it. Older installations with legacy storage must first disable and restore managed settings with the old extension, quit Devin, and move its old global storage out of the way (may contain provider credentials); install the VSIX manually and re-add providers. The extension blocks legacy storage without migrating or deleting it.
+
+Back up legacy storage privately and do not copy it back. The already-installed 0.8.0 updater cannot enforce the minimum platform or Devin version, so installations on Devin older than 3.17.16 must follow this warning and stay on a prior compatible extension rather than one-click installing 1.0.0. Versions 0.8.0 and 1.0.0 both use the `.clean-install-v1` storage generation.
 
 1. Download `devin-fusion-byok-<version>.vsix` from [Releases](https://github.com/TendernessCJS/devin-fusion-byok/releases/latest).
 2. In the Devin Command Palette, run **Extensions: Install from VSIX…** and choose the file, or run this in a terminal:

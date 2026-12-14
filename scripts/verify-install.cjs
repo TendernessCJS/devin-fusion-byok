@@ -55,6 +55,29 @@ function validNativeChat(event) {
     Number.isInteger(event.durationMs) && event.durationMs >= 0 && event.durationMs <= 3600000;
 }
 
+function readRuntimeLog(logPath) {
+  const missingOk = read => {
+    try { return read(); }
+    catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  };
+  const read = file => missingOk(() => {
+    const fd = fs.openSync(file, 'r');
+    try { return { stat: fs.fstatSync(fd), text: fs.readFileSync(fd, 'utf8') }; }
+    finally { fs.closeSync(fd); }
+  });
+  const sameFile = (a, b) => a === b || Boolean(a && b && a.dev === b.dev && a.ino === b.ino);
+  // A concurrent rename can put the current inode in both reads; retry against the new pair.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const current = read(logPath);
+    const previous = read(logPath + '.previous');
+    const currentStat = missingOk(() => fs.statSync(logPath));
+    if (!sameFile(current?.stat ?? null, currentStat)) continue;
+    if (!current && !previous) return null;
+    return [sameFile(previous?.stat, current?.stat) ? '' : previous?.text, current?.text].join('\n');
+  }
+  throw new Error('运行日志正在轮转，请重新验收');
+}
+
 function aggregateLog(events) {
   const chatStatus = {}, chatModel = {}, nativeChatStatus = {};
   let requestErrors = 0, chatErrors = 0, replayFailed = 0, forwardTimeouts = 0, forwardFailed = 0, unparsable = 0;
@@ -342,7 +365,6 @@ async function main() {
   if (!fs.existsSync(extensionPath)) usage();
 
   const checks = [], push = (id, level, message, data) => checks.push({ id, level, message, data });
-  const now = Date.now();
 
   // A. static contract
   let version = null;
@@ -406,9 +428,10 @@ async function main() {
   let agg = null;
   let events = [];
   const logPath = path.join(storage, 'runtime.log');
-  if (!fs.existsSync(logPath)) push('log', 'FAIL', '窗口内无运行记录(runtime.log 不存在)');
+  const logSnapshot = readRuntimeLog(logPath);
+  if (logSnapshot === null) push('log', 'FAIL', '窗口内无运行记录(runtime.log 与 runtime.log.previous 均不存在)');
   else {
-    events = parseLogLines(fs.readFileSync(logPath, 'utf8'), hours, now);
+    events = parseLogLines(logSnapshot, hours, Date.now());
     agg = aggregateLog(events);
     if (!agg.total) push('log', 'FAIL', `窗口内(${hours}h)无运行记录`);
     else {
@@ -450,4 +473,4 @@ async function main() {
   process.exit(exitCode);
 }
 
-module.exports = { parseLogLines, aggregateLog, evaluateLog, evaluateLiveTraffic, evaluateContractCache, compareTrees, verdictOf, evaluateRuntimeHealth, fetchLiveHealth };
+module.exports = { parseLogLines, readRuntimeLog, aggregateLog, evaluateLog, evaluateLiveTraffic, evaluateContractCache, compareTrees, verdictOf, evaluateRuntimeHealth, fetchLiveHealth };

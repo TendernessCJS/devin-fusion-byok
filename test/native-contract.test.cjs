@@ -281,7 +281,7 @@ function runReport(extensionPath) {
 }
 
 test('the report script marks a missing desktop bundle as drift', () => {
-  const { extensionPath } = fakeApp({ desktopMarkers: null });
+  const { extensionPath } = fakeApp({ desktopMarkers: null, version: MIN_DESKTOP_VERSION });
   const report = runReport(extensionPath);
   assert.equal(report.status, 'drift');
   assert.deepEqual(report.missing.desktop, ['artifact-missing']);
@@ -293,6 +293,21 @@ test('the report script reports an unrecognised layout as unavailable', () => {
   const report = runReport(dir);
   assert.equal(report.status, 'unavailable');
   assert.equal(report.code, 'layout-unknown');
+});
+
+test('the report script applies the desktop version floor with all markers present', () => {
+  const { extensionPath } = fakeApp({ version: '3.17.15' });
+  const report = runReport(extensionPath);
+  assert.equal(report.status, 'unavailable');
+  assert.equal(report.code, 'unsupported-version');
+  assert.deepEqual(report.missing, {});
+});
+
+test('the report script keeps a supported baseline ok', () => {
+  const { extensionPath } = fakeApp({ version: MIN_DESKTOP_VERSION });
+  const report = runReport(extensionPath);
+  assert.equal(report.status, 'ok');
+  assert.deepEqual(report.missing, {});
 });
 
 test('a missing informational marker is reported without drift', async () => {

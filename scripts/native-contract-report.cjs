@@ -2,7 +2,7 @@
 // Read-only contract-drift snapshot for release evidence. Reuses the probe's
 // artifact classification and marker tables — never writes, never touches caches.
 const fs = require('node:fs');
-const { REQUIRED, INFORMATIONAL, inspectArtifacts, sha256, scanMarkers, authStoreStatus, appVersionOf } =
+const { REQUIRED, INFORMATIONAL, inspectArtifacts, sha256, scanMarkers, authStoreStatus, desktopSupport } =
   require('../src/activation/native-contract.cjs');
 
 const DEFAULT_EXT = '/Applications/Devin.app/Contents/Resources/app/extensions/windsurf';
@@ -28,9 +28,9 @@ if (!fs.existsSync(extensionPath)) usage();
 
 (async () => {
   const { files, stat, missing, code } = inspectArtifacts(extensionPath);
-  const report = { version: null, artifacts: {}, missing: {}, informational: {},
+  const support = desktopSupport(extensionPath);
+  const report = { version: support.version ?? null, artifacts: {}, missing: {}, informational: {},
     authStore: authStoreStatus(), status: 'ok' };
-  report.version = appVersionOf(files.plist);
   for (const key of KEYS) {
     const entry = { role: NAMES[key], path: files[key], exists: false, bytes: null, sha256: null, required: {}, informational: {} };
     // exists/bytes come from a local stat so an oversized file is still
@@ -50,6 +50,7 @@ if (!fs.existsSync(extensionPath)) usage();
     report.artifacts[key] = entry;
   }
   if (code) { report.status = 'unavailable'; report.code = code; }
+  else if (support.status !== 'supported') { report.status = 'unavailable'; report.code = support.status; }
   for (const key of KEYS) {
     const entry = report.artifacts[key];
     const reqMiss = REQUIRED[key].filter(m => entry.required[m] === 'missing');

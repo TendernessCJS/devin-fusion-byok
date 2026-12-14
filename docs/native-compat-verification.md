@@ -13,9 +13,10 @@
 
 - `language_server_macos_arm` 已不存在；`windsurfLanguageServer`/`setPort` 在产物中消失。探针删除 ls 产物与这两个 exthost 标记，`GetUserJwt`/`GetWebSearchResults` 在 acp REQUIRED。
 - `node scripts/native-contract-report.cjs` 本轮实测：四产物、`status ok`、`missing {}`、informational 仅 `exthost: setCsrfToken`、凭据存储 `present`。
-- 1.0.0 是**上一份已安装基线，不是本源码树的新安装**：2026-12-11 装后 `verify --with-tests` 六项全 PASS，窄测 153 通过 / 0 失败，基线源码 `npm test` 2193 通过 / 0 失败。运行日志窗口内 `chat-complete` 全 200、`request-error` 0。桌面目录由 auth-status 写入，ACP 提供独立会话观测。
-- 可回滚包 `devin-fusion-byok-1.0.0.vsix`：449,482 B，SHA-256 `4deb6da4a8191644905cf7dd02558e4990ca17bcfccdfd9d4f7c5150b74ce648`。回滚并重载后，核对活动 backend 的 `sourceId` 和 `instanceId`，不能只核对磁盘目录。
-- 后续源码契约（探针 v16、激活期桌面版本栅栏、models-only 上传、authStatus 健康面）只由本仓合成测试覆盖；在未重新打包安装前，不声称运行中的 1.0.0 已具备这些行为。
+- 2026-12-11 历史观测：当时已安装的 1.0.0 是**上一份基线，不是本源码树的新安装**；装后 `verify --with-tests` 六项全 PASS，窄测 153 通过 / 0 失败，基线源码 `npm test` 2193 通过 / 0 失败。运行日志窗口内 `chat-complete` 全 200、`request-error` 0。桌面目录由 auth-status 写入，ACP 提供独立会话观测。
+- 2026-12-11 历史观测中的同版本回滚产物 `devin-fusion-byok-1.0.0.vsix`：449,482 B，SHA-256 `4deb6da4a8191644905cf7dd02558e4990ca17bcfccdfd9d4f7c5150b74ce648`；它不是当前候选包。回滚并重载后，核对活动 backend 的 `sourceId` 和 `instanceId`，不能只核对磁盘目录。
+- 后续源码契约（探针 v16、激活期桌面版本栅栏、models-only 上传、authStatus 健康面）只由本仓合成测试覆盖；在未重新打包安装前，不声称运行中的 1.0.0 已具备这些行为，也不声称当前 1.0.0 已经发布。
+- 2026-12-14 同版本覆盖安装后的实例扫描验证了真实 BYOK 完成与 assignment 固定枚举；`native-chat` 只证明透传 `GetChatMessage` 的上游 HTTP 响应完整结束，不证明 SWE 执行或角色关联。
 
 ### 原生 allowlist 权威边界（2026-12-11）
 
@@ -23,7 +24,7 @@
 
 ## 当前复验
 
-一条命令覆盖「静态契约 → 运行期契约缓存 → 已安装扩展身份 → 活 backend 身份/代理就绪 → 运行日志聚合」：
+一条命令覆盖「静态契约 → 运行期契约缓存 → 已安装扩展身份 → 活 backend 身份/代理就绪 → 运行日志聚合」；日志读取合并保留期内的 `runtime.log` 与 `runtime.log.previous`：
 
 ```bash
 npm run verify                    # 默认 24h 日志窗口
@@ -51,6 +52,6 @@ npm run verify -- --with-tests --require-live=byok --since='2026-12-11T13:09:00Z
 ## 未验证
 
 - 企业部署 origin：静态检查发现桌面诊断的 `deployment_default` 不能代表扩展宿主；远端原生宿主有独立的会话取源，本地另有持久化路径。没有可验证的独立部署信号时，不能据此把未知流量转发到 SaaS。旧 LS 取源及相关门控仍待替换。
-- 真实 Fusion Lead/Sidekick 端到端会话：尚无实际 BYOK Fusion 角色关联与推理证据。
+- 真实 Fusion Lead/Sidekick 端到端会话：BYOK 完成与 assignment 枚举已有实例窗口证据，但角色关联到具体 SWE 执行的证据仍未验证。
 - 远端窗口（Remote-SSH/WSL/cloud）的真实隧道、目录与推理行为。
 - `assignment_jwt` 的运行时校验。

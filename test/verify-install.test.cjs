@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { parseLogLines, aggregateLog, evaluateLog, evaluateLiveTraffic, evaluateContractCache, compareTrees, verdictOf } =
+const { parseLogLines, readRuntimeLog, aggregateLog, evaluateLog, evaluateLiveTraffic, evaluateContractCache, compareTrees, verdictOf } =
   require('../scripts/verify-install.cjs');
 const { PROBE_VERSION } = require('../src/activation/native-contract.cjs');
 
@@ -229,6 +229,37 @@ test('live traffic: a WARN runtime verdict never qualifies traffic', () => {
   const strict = evaluateLiveTraffic(events, runtime, { requireLive: 'byok' });
   assert.equal(strict.level, 'FAIL');
   assert.equal(strict.data.completed, 0);
+});
+
+test('readRuntimeLog combines rotated previous and current logs for live traffic', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dfbyok-verify-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const logPath = path.join(root, 'runtime.log');
+  fs.writeFileSync(logPath + '.previous', [
+    line('2026-11-09T11:05:00Z', 'chat-complete', { status: 200, instanceId: 'current' }),
+    line('2026-11-09T11:06:00Z', 'chat-complete', { status: 200, instanceId: 'old' }),
+  ].join('\n'));
+  fs.writeFileSync(logPath, nativeChatLine('2026-11-09T11:10:00Z'));
+
+  const events = parseLogLines(readRuntimeLog(logPath), 24, NOW);
+  const byok = evaluateLiveTraffic(events, LIVE_RUNTIME, { requireLive: 'byok' });
+  assert.equal(byok.level, 'PASS');
+  assert.equal(byok.data.completed, 1);
+  assert.equal(byok.data.nativeChatCompletions, 1);
+  const fusion = evaluateLiveTraffic(events, LIVE_RUNTIME, { requireLive: 'fusion' });
+  assert.equal(fusion.level, 'FAIL');
+  assert.equal(fusion.data.completed, 1);
+  assert.equal(fusion.data.nativeChatCompletions, 1);
+
+  fs.rmSync(logPath);
+  const previousOnly = parseLogLines(readRuntimeLog(logPath), 24, NOW);
+  const recovered = evaluateLiveTraffic(previousOnly, LIVE_RUNTIME, { requireLive: 'byok' });
+  assert.equal(recovered.level, 'PASS');
+  assert.equal(recovered.data.completed, 1);
+  assert.equal(recovered.data.nativeChatCompletions, 0);
+
+  fs.rmSync(logPath + '.previous');
+  assert.equal(readRuntimeLog(logPath), null);
 });
 
 test('a stale contract cache fails; a fresh ok cache passes', () => {
