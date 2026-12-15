@@ -56,9 +56,14 @@ description: REA 原生面与 JS 语义图的能力边界与预算实测——�
 紧接着 `inspect_analysis_view`，或立刻 `export_evidence_bundle`；会话重启后按旧 id 取会得
 `evidence_integrity_mismatch`（`reason: missing`）。
 
-**交叉验证一条**：REA `open_binary` 的 `sha256` 与本仓探针 `native-contract.json` 的 `signature` 逐段对应
-（顺序 `cli:ls:desktop:chat:acp`；2026-10-28 复核 ls=第 2 段 `9d9fad2b…`、acp=第 5 段 `fa7fbaba…`），
-可复用确认「两边看的是同一份产物」。
+**交叉验证一条（历史口径）**：REA `open_binary` 的 `sha256` 曾与本仓探针 `native-contract.json` 的旧五段 `signature` 逐段对应
+（历史顺序 `cli:ls:desktop:chat:acp`；2026-10-28 复核 ls=第 2 段 `9d9fad2b…`、acp=第 5 段 `fa7fbaba…`）。
+这只是历史证据：现行签名是 `cli`/`desktop`/`acp`/`exthost` 四个 keyed hash 依序拼接，不得再把旧五段格式当当前契约。
+
+## 3.17.20 REA 7.1.0 复核（2026-12-15）
+
+- member-mutation alias states 默认门槛为 `524288`；CLI 按次提高用环境变量 `REA_JAVASCRIPT_MEMBER_MUTATION_ALIAS_STATES`（放在单次调用环境，不写持久配置）。`1048576` + `max_heap_mb:8192` + `analysis_timeout_ms:180000` 也已试过：进程 exit 0，但成员变更阶段仍超限，retained call-flow 为 0；不要把 exit 0 当完成证明。
+- 优先使用聚焦、未执行的 fragments 取证：每个 fragment 记录原始路径、sha256 与字节范围、wrapper 出处，并用跨模块静态锚点互证；这种证据只能证明静态结构，不能声称运行时行为或完整性。
 
 ## 逐版本复核（3.11.228 / 3.12.28，结论）
 

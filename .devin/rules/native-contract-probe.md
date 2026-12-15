@@ -21,7 +21,7 @@ description: "改探针标记表或缓存判定，或排查「Devin 升级后插
 - **服务命名空间**：三个 LS 时代命名空间卡控已随目录桥一起退役；Fast Context 的 `GetUserJwt`/`GetWebSearchResults` 改在 acp `REQUIRED` 设卡。
 
 - **凭据存储探针（`authStoreStatus`）**：只读打开 `state.vscdb` 查 `windsurfAuthStatus` 是否存在 → `present|missing|unknown`；**只上报、不参与 drift、绝不读值**，且只在真扫描路径执行（`stat`/`signature` 命中时不打开数据库）。
-- **三级缓存判定**（缓存 = globalStorage `native-contract.json`）：`stat`（四产物 size+mtimeMs 全等）→ `signature`（`cli=<sha256>:desktop=<sha256>:acp=<sha256>:exthost=<sha256>` 的键控拼接，mtime 变字节不变走这层并回写 stat）→ 每产物单遍合并扫描。单产物 >400 MB 记 `too-large`（cli→unavailable，bundle→drift）。
+- **三级缓存判定**（缓存 = globalStorage `native-contract.json`）：`stat`（四产物 size、mtimeMs、ctimeMs、dev、ino 全等）→ `signature`（`cli=<sha256>:desktop=<sha256>:acp=<sha256>:exthost=<sha256>` 的键控拼接，mtime 变字节不变走这层并回写 stat）→ 每产物单遍合并扫描。单产物 >400 MB 记 `too-large`（cli→unavailable，bundle→drift）。保留大小和 mtime 的替换仍会失去此快速命中；签名缺失时也不复用。
 - **纪律**：探针只读，**不得据此自动降级或关闭任何功能**；drift 写一条 `native-contract-drift` 并在面板显示「桌面主 bundle 缺少 …」；`reused`/`unavailable`/`unsupported` 静默。
 - **报告脚本**：`node scripts/native-contract-report.cjs [--json]` 输出四产物 sha256 与标记命中快照，发布前留档 diff。只读。
 - **已知边界**：只覆盖字符串级契约——字段号语义、行为、消息形状变化查不出来。

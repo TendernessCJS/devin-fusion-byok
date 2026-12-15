@@ -1,4 +1,5 @@
 'use strict';
+const { isDeepStrictEqual } = require('node:util');
 const { parseFields, fields, str, s, m } = require('../protocol/wire.cjs');
 const { OWN_GROUP, ownUid, has, concat, expandHiddenByFamily, nativeUid, isFastLeadUid } = require('./identity.cjs');
 const { rpcShape, rewriteMessage, reportFusionStatus, protoUid, protoFamilyUid, jsonKey, jsonMetadata, nativeEntries, reportNativeModels, protoPickerGroups, jsonPickerGroups, isOwnUid } = require('./payload.cjs');
@@ -133,7 +134,7 @@ function augmentCatalog(data, { rpc, format = {}, catalog, onFusionStatus, onNat
     if (format.json === true) {
       if (!shape.status) return augmentJsonList(data, catalog, shape.sorts, onFusionStatus, onNativeModels, shape.source, preserveUnemitted);
       const statusKey = jsonKey(data, 'userStatus', 'user_status'), status = data?.[statusKey];
-      if (!status || typeof status !== 'object' || Array.isArray(status)) return data;
+      if (!status || typeof status !== 'object' || Array.isArray(status)) { skip('shape-unrecognized'); return data; }
       const configKey = jsonKey(status, 'cascadeModelConfigData', 'cascade_model_config_data');
       return { ...data, [statusKey]: { ...status, [configKey]: augmentJsonList(status[configKey] || {}, catalog, true, onFusionStatus, onNativeModels, shape.source, preserveUnemitted) } };
     }
@@ -380,6 +381,24 @@ function augmentLocalModelChoices(data, format, catalog, skip = () => {}, retire
       return ownUid(fusion.leadUid) && Object.hasOwn(catalog.routes, fusion.leadUid) &&
         (fusion.sidekickNative ? native.has(fusion.sidekickUid) : ownUid(fusion.sidekickUid) && Object.hasOwn(catalog.routes, fusion.sidekickUid));
     }).map(model => model.uid);
+    const additionSet = new Set(additions);
+    const routed = uid => ownUid(uid) && catalog.routes && Object.hasOwn(catalog.routes, uid);
+    const allowlistBlocked = catalog.models.filter(model => {
+      if (!isOwn(model.uid) || additionSet.has(model.uid)) return false;
+      const fusion = catalog.fusions?.[model.uid];
+      if (!fusion) return false;
+      const nativeMissing = fusion.leadNative && !native.has(fusion.leadUid) ||
+        fusion.sidekickNative && !native.has(fusion.sidekickUid);
+      if (!nativeMissing) return false;
+      if (!fusion.leadNative && !routed(fusion.leadUid)) return false;
+      if (!fusion.sidekickNative && !routed(fusion.sidekickUid)) return false;
+      return true;
+    }).map(model => model.uid);
+    const finish = output => {
+      const unchanged = format.json ? isDeepStrictEqual(output, data) : Buffer.isBuffer(output) && output.equals(data);
+      if (unchanged && allowlistBlocked.some(uid => !entries.includes(uid))) skip('allowlist-excluded');
+      return output;
+    };
     if (preserveUnemitted) {
       // Additive-only: retain every stored choice; additions merely dedupe.
       // Mirrored uids are emitted before additions: on the next pass they are
@@ -387,11 +406,11 @@ function augmentLocalModelChoices(data, format, catalog, skip = () => {}, retire
       const tail = [...mirrored];
       for (const uid of additions) if (!tail.includes(uid)) tail.push(uid);
       const added = new Set(tail);
-      if (format.json) return { ...data, [key]: [...entries.filter(uid => !added.has(uid)), ...tail] };
-      return concat([...parsed.filter(f => !(f.number === 7 && added.has(f.value.toString('utf8')))).map(f => f.raw), ...tail.map(uid => s(7, uid))]);
+      if (format.json) return finish({ ...data, [key]: [...entries.filter(uid => !added.has(uid)), ...tail] });
+      return finish(concat([...parsed.filter(f => !(f.number === 7 && added.has(f.value.toString('utf8')))).map(f => f.raw), ...tail.map(uid => s(7, uid))]));
     }
-    if (format.json) return { ...data, [key]: [...entries.filter(uid => !isOwn(uid)), ...mirrored, ...additions] };
-    return concat([...parsed.filter(f => !(f.number === 7 && isOwn(f.value.toString('utf8')))).map(f => f.raw), ...mirrored.map(uid => s(7, uid)), ...additions.map(uid => s(7, uid))]);
+    if (format.json) return finish({ ...data, [key]: [...entries.filter(uid => !isOwn(uid)), ...mirrored, ...additions] });
+    return finish(concat([...parsed.filter(f => !(f.number === 7 && isOwn(f.value.toString('utf8')))).map(f => f.raw), ...mirrored.map(uid => s(7, uid)), ...additions.map(uid => s(7, uid))]));
   } catch { skip('transform-failed'); return data; }
 }
 

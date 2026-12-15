@@ -119,10 +119,11 @@ function fixture(t, initial = {}) {
     './runtime/host/acp-observer.cjs': { installAcpObserver: () => {
       // Each install is its own generation: counters and attachment live on
       // the instance, so a reinstalled observer provably starts blank.
-      const observer = { attached: false, responses: 0, last: null };
+      const observer = { attached: false, responses: 0, last: null, modelResponses: 0, lastModel: null };
       acpObservers.push(observer);
       return {
-        get status() { return { attached: observer.attached, responses: observer.responses, last: observer.last }; },
+        get status() { return { attached: observer.attached, responses: observer.responses, last: observer.last,
+          modelResponses: observer.modelResponses, lastModel: observer.lastModel }; },
         dispose() { acpDisposed += 1; } };
     } },
     './runtime/host/auth-status.cjs': { installAuthStatusInjection: options => {
@@ -1485,6 +1486,7 @@ test('a re-enabled generation starts with a blank observer instead of inheriting
   const acpItem = () => f.managerOptions().health().items.find(item => item.id === 'acp');
   const first = f.acpObservers().at(-1);
   first.attached = true; first.responses = 3; first.last = { ownModels: 5, plainModels: 5, fusionModels: 0, uniqueModels: 20 };
+  first.modelResponses = 3; first.lastModel = first.last;
   assert.equal(acpItem().state, 'ok', 'the first generation proves its observation');
   await f.commands.get('devinFusionByok.disable')();
   const config = JSON.parse(fs.readFileSync(f.configFile)); config.enabled = true;

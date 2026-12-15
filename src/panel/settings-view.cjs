@@ -227,7 +227,8 @@ function createSettingsView(ui) {
       for (const d of report.details || []) {
         if (typeof d.injected === 'number' && d.injected > 0) parts.push(t('settings.cache.injected', { name: d.name.split('.')[0], count: d.injected }));
       }
-      const SKIP_REASONS = { 'no-improvement': t('settings.cache.skip.noImprovement'), unsupported: t('settings.cache.skip.unsupported'), 'read-failed': t('settings.cache.skip.readFailed') };
+      const SKIP_REASONS = { 'no-improvement': t('settings.cache.skip.noImprovement'), unsupported: t('settings.cache.skip.unsupported'), 'read-failed': t('settings.cache.skip.readFailed'),
+        'allowlist-excluded': t('settings.cache.skip.allowlistExcluded') };
       // Injection failures and unreadable/unsupported cache formats are not "no
       // rewrite needed": the file was left alone for a reason the user can act on.
       const SKIP_WARNINGS = {

@@ -7,6 +7,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { buildCatalog } = require('../src/catalog.cjs');
 const { publicState } = require('../src/panel/panel-state.cjs');
+const { checkInjectionHealth } = require('../src/runtime/host/injection-health.cjs');
 
 const source = fs.readFileSync(path.join(__dirname, '../src/runtime/host/acp-observer.cjs'), 'utf8');
 const NATIVE_MAIN = '/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/dist/extension.js';
@@ -122,13 +123,52 @@ test('counts all three session response methods and reports absent model lists e
   assert.equal(f.logs.at(-1).counts.modelSelectors, 0);
 });
 
+test('model-selector evidence counts only selector-bearing responses and drives production health stages', async () => {
+  const f = fixture(), handle = f.install();
+  const acpState = () => checkInjectionHealth({
+    backendStatus: 'running', envValue: 'http://127.0.0.1:39842', expectedEnv: 'http://127.0.0.1:39842',
+    cliCache: { checked: 1, refreshed: [], skipped: [], errors: [],
+      coverage: { dirState: 'ok', supported: 1, legacy: [], unsupported: [] } },
+    acpObserved: handle.status.modelResponses,
+    acpOwnModels: handle.status.lastModel?.ownModels ?? 0,
+    acpAttached: handle.status.attached,
+    ownModels: 1,
+  }).items.find(item => item.id === 'acp').state;
+  assert.equal(acpState(), 'unknown', 'before registration the observation is unproven');
+  const withByok = { configOptions: [{ category: 'model', type: 'select', options: [{ value: 'dfbyok-one' }] }] };
+  const modeOnly = { configOptions: [{ category: 'mode', type: 'select', options: [{ value: 'dfbyok-not-a-model' }] }] };
+  const emptyModel = { configOptions: [{ category: 'model', type: 'select', options: [] }] };
+  const queue = [withByok, modeOnly, emptyModel].map(value => Promise.resolve(value));
+  const connection = { sendRequest() { return queue.shift(); } };
+  f.api.registerConnection(connection);
+  assert.equal(handle.status.attached, true);
+  assert.equal(acpState(), 'unknown', 'before any model selector the observation is unproven');
+
+  await connection.sendRequest({ method: 'session/new' }); await tick();
+  assert.equal(handle.status.modelResponses, 1);
+  assert.equal(handle.status.lastModel.ownModels, 1);
+  assert.equal(acpState(), 'ok');
+
+  await connection.sendRequest({ method: 'session/set_config_option' }); await tick();
+  assert.equal(handle.status.modelResponses, 1, 'a mode-only response is not model-selector evidence');
+  assert.equal(handle.status.lastModel.ownModels, 1, 'the prior selector-bearing snapshot remains authoritative');
+  assert.equal(acpState(), 'ok');
+
+  await connection.sendRequest({ method: 'session/set_config_option' }); await tick();
+  assert.equal(handle.status.modelResponses, 2);
+  assert.equal(handle.status.lastModel.ownModels, 0);
+  assert.equal(acpState(), 'bad');
+  assert.equal(handle.status.responses, 3, 'raw observation telemetry still counts every observed response');
+});
+
 test('registration and request errors retain their exact original identity', async () => {
   const f = fixture(), registrationError = new Error('private-registration-failure');
   f.api.registerConnection = () => { throw registrationError; };
-  f.install();
+  const handle = f.install();
   const connection = f.connection(null), original = connection.sendRequest;
   assert.throws(() => f.api.registerConnection(connection), error => error === registrationError);
   assert.equal(connection.sendRequest, original);
+  assert.equal(handle.status.attached, false, 'a registration that native rejects is never counted as attached');
   const g = fixture(); g.install();
   const failure = new Error('private-native-failure');
   const sync = { sendRequest() { throw failure; } };

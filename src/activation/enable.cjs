@@ -150,7 +150,7 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
   const acpObservation = () => {
     try {
       const status = state.acpObserver?.status;
-      return { seq: status?.responses ?? 0, ownModels: status?.last?.ownModels ?? 0, attached: status?.attached === true };
+      return { seq: status?.modelResponses ?? 0, ownModels: status?.lastModel?.ownModels ?? 0, attached: status?.attached === true };
     } catch { return { seq: 0, ownModels: 0, attached: false }; }
   };
   const authStatusObservation = () => {

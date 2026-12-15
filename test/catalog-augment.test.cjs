@@ -895,3 +895,33 @@ test('the f32 mirror filter disengages when no official-shaped fusion rows domin
   assert.deepEqual(filtered.map(record => record.uid).sort(), ['fusion-official-a-sidekick-b', 'fusion-official-c-sidekick-d'],
     'mirrors drop only while official-shaped rows dominate');
 });
+
+test('team settings reports allowlist-excluded only after the live rewrite has converged', () => {
+  const rpc = '/exa.seat_management_pb.SeatManagementService/GetCliTeamSettings';
+  const present = 'dfbyok-cpa-alpha-1111111111111111';
+  const injectable = 'dfbyok-cpa-beta-2222222222222222';
+  const nativeLead = 'native-claude-lead-high';
+  const blocked = `fusion-${nativeLead}-sidekick-${injectable}`;
+  const limited = {
+    models: [{ uid: present }, { uid: injectable }, { uid: blocked }],
+    routes: {
+      [present]: { uid: present, providerId: 'cpa', model: 'alpha' },
+      [injectable]: { uid: injectable, providerId: 'cpa', model: 'beta' },
+    },
+    fusions: { [blocked]: { uid: blocked, leadUid: nativeLead, sidekickUid: injectable, leadNative: true, sidekickNative: false } },
+    matrixUids: [blocked],
+  };
+  for (const format of [proto, json]) {
+    const input = format.json ? { allowedModelUids: ['native-unrelated', present] } : cat(s(7, 'native-unrelated'), s(7, present));
+    const firstCodes = [];
+    const rewritten = augmentCatalog(input, { rpc, format, catalog: limited, onSkip: code => firstCodes.push(code) });
+    assert.deepEqual(firstCodes, [], 'a live rewrite with a real addition is not an allowlist skip');
+    const values = format.json ? rewritten.allowedModelUids : fields(rewritten, 7).map(field => field.value.toString('utf8'));
+    assert.ok(values.includes(injectable));
+    assert.ok(!values.includes(blocked));
+    const secondCodes = [];
+    const converged = augmentCatalog(rewritten, { rpc, format, catalog: limited, onSkip: code => secondCodes.push(code) });
+    assert.deepEqual(converged, rewritten);
+    assert.deepEqual(secondCodes, ['allowlist-excluded']);
+  }
+});

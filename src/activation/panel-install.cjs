@@ -10,6 +10,7 @@ const { checkInjectionHealth } = require('../runtime/host/injection-health.cjs')
 const { isOwnUid } = require('../catalog.cjs');
 const { PORT } = require('../runtime/port.cjs');
 const { translator } = require('../i18n/index.cjs');
+const { readCliEnvironmentUrl } = require('./cli-environment.cjs');
 
 // i18n: the activation's language service (src/i18n createI18n); without it the
 // host renders zh-CN and offers no language option.
@@ -42,7 +43,7 @@ function createPanelHost({ vscode, context, config, configFile, root, log, outpu
     const readHealth = () => checkInjectionHealth({
       enabled: config().enabled !== false,
       backendStatus: runtime().backendStatus(),
-      envValue: (() => { try { return vscode.workspace.getConfiguration('devin.acp').get('agentEnv')?.['devin-cli']?.WINDSURF_API_SERVER_URL ?? null; } catch { return null; } })(),
+      envValue: readCliEnvironmentUrl(vscode.workspace),
       expectedEnv: 'http://127.0.0.1:' + PORT,
       cliCache: cacheSync.report(),
       acpObserved: runtime().acpObservation().seq,

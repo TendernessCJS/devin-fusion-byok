@@ -207,6 +207,50 @@ test('a bare UserStatus cache is rewritten end to end through the real augmenter
   assert.deepEqual(run(true).skipped.map(skip => skip.reason), ['no-improvement'], 'a second forced pass changes nothing');
 });
 
+test('team_settings counts only real injections and reports allowlist-blocked fusions once converged', () => {
+  const dir = tmpdir();
+  const name = 'team_settings.eeeeeeeeeeeeeeee.bin';
+  const present = 'dfbyok-cpa-alpha-1111111111111111';
+  const injectable = 'dfbyok-cpa-beta-2222222222222222';
+  const nativeLead = 'native-claude-lead-high';
+  const blocked = `fusion-${nativeLead}-sidekick-${injectable}`;
+  const current = {
+    models: [{ uid: present }, { uid: injectable }, { uid: blocked }],
+    routes: {
+      [present]: { uid: present, providerId: 'cpa', model: 'alpha' },
+      [injectable]: { uid: injectable, providerId: 'cpa', model: 'beta' },
+    },
+    fusions: { [blocked]: { uid: blocked, leadUid: nativeLead, sidekickUid: injectable, leadNative: true, sidekickNative: false } },
+    matrixUids: [blocked], hiddenNativeModelUids: [], hiddenFusionUids: [], nativeUids: [], mirrorNativeAllowlist: false,
+  };
+  const expected = current.models.map(model => model.uid);
+  writeCache(dir, name, ['native-unrelated', present]);
+  const before = readCache(dir, name);
+  const run = () => refreshStaleCliCaches({ dir, expectedUids: expected, matrixUids: current.matrixUids,
+    augment: (payload, rpc, report) => augmentCatalog(payload, { rpc, format: { json: false }, catalog: current, onSkip: report }) });
+
+  const first = run();
+  assert.deepEqual(first.refreshed, [name]);
+  assert.deepEqual(first.errors, []);
+  assert.deepEqual(first.details, [{ name, missing: 2, stale: 0, injected: 1 }],
+    'the blocked fusion remains missing and must not count as injected');
+  const firstCache = readCache(dir, name);
+  const firstUids = fields(Buffer.from(firstCache.envelope.payload, 'base64'), 7).map(field => field.value.toString('utf8'));
+  assert.ok(firstUids.includes(present));
+  assert.ok(firstUids.includes(injectable), 'the route that the allowlist can accept is injected');
+  assert.ok(!firstUids.includes(blocked), 'the fusion whose native lead is unlicensed stays out');
+  const backup = readCache(dir, name + '.bak');
+  assert.deepEqual(backup.raw, before.raw, 'the first rewrite backs up the original bytes');
+
+  const second = run();
+  assert.deepEqual(second.refreshed, []);
+  assert.deepEqual(second.errors, []);
+  assert.deepEqual(second.skipped, [{ name, reason: 'allowlist-excluded', missing: 1, stale: 0 }]);
+  assert.notEqual(second.skipped[0].reason, 'no-improvement');
+  assert.deepEqual(readCache(dir, name).raw, firstCache.raw, 'the converged payload is byte-identical');
+  assert.deepEqual(readCache(dir, name + '.bak').raw, backup.raw, 'the skipped pass does not rewrite .bak');
+});
+
 test('a GetCliTeamSettings payload that cannot be read reports instead of reading as current', () => {
   const dir = tmpdir();
   const name = 'team_settings.aaaaaaaaaaaaaaaa.bin';

@@ -272,6 +272,28 @@ test('an attachment after the current activation baseline suppresses its probe',
   layer.remove();
 });
 
+test('a native registration throw after attach is rolled back and never counts as an attachment', () => {
+  const events = [], logs = [], probes = [];
+  const nativeError = new Error('native registration failure');
+  const api = { registerConnection() { events.push('register'); throw nativeError; } };
+  const scheduler = { setTimeout(fn, ms) { probes.push({ fn, ms }); return { unref() {} }; } };
+  const registry = createAcpRegistry(api, { log: (event, data) => logs.push({ event, data }), scheduler });
+  let registered = 0;
+  registry.addLayer({ id: 'candidate', priority: 5,
+    attach(target) { events.push('attach'); return target; },
+    detach() { events.push('detach'); },
+    registered() { registered++; } });
+  const connector = { sendRequest() {} };
+  assert.throws(() => api.registerConnection(connector), error => error === nativeError);
+  assert.deepEqual(events, ['attach', 'register', 'detach']);
+  assert.equal(registered, 0);
+  assert.equal(registry.everAttached(), false);
+  assert.equal(probes.length, 1);
+  probes[0].fn();
+  assert.deepEqual(logs.map(entry => entry.event), ['acp-attach-missing'],
+    'the zero attachment count leaves the missing-attach guard armed');
+});
+
 test('updateConnection dispatches to layer update hooks and unwrap restores it', () => {
   const events = [];
   const api = {

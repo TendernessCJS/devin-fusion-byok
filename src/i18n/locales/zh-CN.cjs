@@ -311,6 +311,7 @@ module.exports = Object.freeze({
   'settings.cache.rewritten': '已重写 {names}',
   'settings.cache.injected': '{name} 注入 {count} 条',
   'settings.cache.skip.noImprovement': '已是最新',
+  'settings.cache.skip.allowlistExcluded': '部分组合不在当前团队许可内',
   'settings.cache.skip.unsupported': '格式不支持',
   'settings.cache.skip.readFailed': '读取失败',
   'settings.cache.warn.retireWithheld': '官方目录未就绪，暂不清理',
@@ -595,13 +596,13 @@ module.exports = Object.freeze({
 
   // ── 注入健康（runtime/host/injection-health.cjs，仅显示在设置页）──
   'health.backend': '后台服务',
-  'health.env': '推理入口',
+  'health.env': '推理入口设置',
   'health.cache': 'CLI 缓存',
   'health.acp': '会话模型',
   'health.authStatus': '桌面模型目录',
   'health.disabled': '插件已停用。',
   'health.backend.hint': '后台服务未运行：打开面板查看错误，或「停用并恢复连接」后重新启用。',
-  'health.env.hint': '推理入口被改写：检查设置里的 devin.acp.agentEnv，其他扩展或手工改动会覆盖它。',
+  'health.env.hint': '这里只检查当前 devin.acp.agentEnv 配置，不代表已启动进程实际携带的环境：检查该设置是否被其他扩展或手工改动覆盖。',
   'health.cache.writeFailed': 'CLI 缓存写入失败：在面板点「刷新缓存」，仍失败时查看输出通道。',
   'health.cache.unsupported': '发现未知代际的 CLI 缓存文件，当前插件未适配，未做处理：请更新插件后重试。',
   'health.cache.unchecked': 'CLI 缓存尚未检查或缓存目录不可读：在面板点「刷新缓存」执行一次检查。',

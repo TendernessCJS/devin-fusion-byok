@@ -311,6 +311,7 @@ module.exports = Object.freeze({
   'settings.cache.rewritten': 'Rewrote {names}',
   'settings.cache.injected': '{name}: injected {count}',
   'settings.cache.skip.noImprovement': 'already current',
+  'settings.cache.skip.allowlistExcluded': 'some combinations are outside the team allowlist',
   'settings.cache.skip.unsupported': 'unsupported format',
   'settings.cache.skip.readFailed': 'read failed',
   'settings.cache.warn.retireWithheld': 'official catalog not ready, cleanup deferred',
@@ -595,13 +596,13 @@ module.exports = Object.freeze({
 
   // ── Injection health (runtime/host/injection-health.cjs, settings tab only) ──
   'health.backend': 'Backend',
-  'health.env': 'Inference endpoint',
+  'health.env': 'Inference endpoint setting',
   'health.cache': 'CLI cache',
   'health.acp': 'Session models',
   'health.authStatus': 'Desktop model catalog',
   'health.disabled': 'The extension is disabled.',
   'health.backend.hint': 'The backend is not running: check the panel for errors, or run "Disable and Restore Connection" and enable again.',
-  'health.env.hint': 'The inference endpoint was overwritten: check devin.acp.agentEnv in your settings; other extensions or manual edits can override it.',
+  'health.env.hint': 'This checks only the current devin.acp.agentEnv configuration, not the environment of an already spawned process: check the setting for overrides by other extensions or manual edits.',
   'health.cache.writeFailed': 'Writing the CLI cache failed: click "Refresh cache" in the panel. If it still fails, check the output channel.',
   'health.cache.unsupported': 'Found a CLI cache file of an unknown generation that this version does not support, so it was left alone: update the extension and retry.',
   'health.cache.unchecked': 'The CLI cache has not been checked or its directory is unreadable: click "Refresh cache" in the panel to check it.',

@@ -266,8 +266,8 @@ function atomicWrite(file, data) {
 const presentUids = (kind, payload, expected) => ownedIn(kind, payload, expected).present;
 
 // Rewrites stale backend-owned cache files in place: the augmented payload
-// must keep every expected uid already present and add at least one, the
-// original bytes are kept at `<file>.bak`, and the envelope metadata is
+// must keep every expected uid already present and change the stored bytes,
+// the original bytes are kept at `<file>.bak`, and the envelope metadata is
 // preserved verbatim. Files without the dfbyok marker belong to other
 // identities and are never touched; the primary file is never renamed or
 // deleted.
@@ -356,6 +356,7 @@ function refreshStaleCliCaches({ dir, expectedUids = [], staleProbe, augment, fo
     // changes the bytes; an identical payload is the one no-improvement case
     // (it also avoids pointless .bak churn).
     const before = presentUids(entry.kind, payload, expected), after = presentUids(entry.kind, next, expected);
+    const injected = [...after].filter(uid => !before.has(uid)).length;
     if (![...before].every(uid => after.has(uid)) || payload.equals(next)) {
       // `no-improvement` must mean "nothing left to do". When the augmenter
       // reported a skip and expected uids are still absent afterwards the
@@ -419,8 +420,11 @@ function refreshStaleCliCaches({ dir, expectedUids = [], staleProbe, augment, fo
         writeHistory.set(entry.file, { hash, count: 1, until: 0, level: 0 });
       }
       refreshed.push(entry.name);
+      // `missing` is the pre-rewrite gap that triggered the work; `injected`
+      // is only what this write actually added, so allowlist-blocked uids do
+      // not inflate the panel count.
       details.push({ name: entry.name, missing: entry.missing.length, stale: (entry.stale || []).length,
-        injected: entry.missing.length });
+        injected });
     } catch (error) {
       errors.push({ name: entry.name, code: error?.code || 'write-failed' });
     }

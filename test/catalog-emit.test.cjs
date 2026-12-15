@@ -281,6 +281,12 @@ test('unknown RPCs, empty catalogs, missing user status and malformed responses 
   for (const invalid of [{}, { userStatus: null }, { userStatus: { cascadeModelConfigData: { clientModelConfigs: 'invalid' } } }]) {
     assert.equal(augmentCatalog(invalid, { rpc: lsStatus, format: json, catalog }), invalid);
   }
+  for (const invalid of [{}, { userStatus: null }]) {
+    const jsonCodes = [];
+    assert.equal(augmentCatalog(invalid, { rpc: lsStatus, format: json, catalog, onSkip: code => jsonCodes.push(code) }), invalid,
+      'the envelope-less JSON object is returned as the same object');
+    assert.deepEqual(jsonCodes, ['shape-unrecognized']);
+  }
 });
 
 test('a valid user status without catalog gains only catalog data', () => {

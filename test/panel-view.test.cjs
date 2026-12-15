@@ -355,6 +355,13 @@ test('the cache report surfaces injected counts per rewritten file and tolerates
   assert.doesNotMatch(textOf(byId('cache-report')), /注入/, 'no injected line without details');
 });
 
+test('the cache report explains combinations excluded by the team allowlist', () => {
+  const { byId, receive } = panel();
+  receive({ data: { type: 'state', state: { ...state(), cliCache: { at: '2026-10-14T12:00:00.000Z', checked: 1,
+    refreshed: [], skipped: [{ name: 'team_settings.abcd1234.bin', reason: 'allowlist-excluded' }], errors: [] } } } });
+  assert.match(textOf(byId('cache-report')), /team_settings 无需重写（部分组合不在当前团队许可内）/);
+});
+
 
 test('the cache report splits own counts by identity only when two coexist', () => {
   const { byId, receive } = panel();

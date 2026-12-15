@@ -217,6 +217,28 @@ test('changed binary bytes force a rescan against the real markers', async () =>
   assert.deepEqual(result.missing.desktop, ['cascade_model_config_data']);
 });
 
+test('same-size artifact changes with a restored mtime invalidate the stat fast path', async () => {
+  const { extensionPath, cacheFile, files } = fakeApp();
+  const stamp = new Date('2026-12-14T00:00:00Z');
+  fs.utimesSync(files.desktop, stamp, stamp);
+  assert.equal((await checkNativeContract({ extensionPath, cacheFile })).status, 'ok');
+  const before = fs.statSync(files.desktop);
+  const marker = 'cascade_model_config_data';
+  const bytes = fs.readFileSync(files.desktop);
+  const offset = bytes.indexOf(marker);
+  assert.notEqual(offset, -1);
+  bytes.fill(0, offset, offset + marker.length);
+  fs.writeFileSync(files.desktop, bytes);
+  fs.utimesSync(files.desktop, stamp, stamp);
+  const after = fs.statSync(files.desktop);
+  assert.equal(after.size, before.size);
+  assert.equal(after.mtimeMs, before.mtimeMs);
+  const result = await checkNativeContract({ extensionPath, cacheFile });
+  assert.equal(result.reused, false);
+  assert.equal(result.status, 'drift');
+  assert.deepEqual(result.missing.desktop, [marker]);
+});
+
 test('a legacy cache without a stat field still reuses on the signature', async () => {
   const { extensionPath, cacheFile, files } = fakeApp();
   await checkNativeContract({ extensionPath, cacheFile });
@@ -226,6 +248,15 @@ test('a legacy cache without a stat field still reuses on the signature', async 
   const result = await checkNativeContract({ extensionPath, cacheFile });
   assert.equal(result.reused, true);
   assert.equal(result.status, 'ok');
+});
+
+test('a cache without a signature is repaired instead of reused', async () => {
+  const { extensionPath, cacheFile } = fakeApp();
+  assert.equal((await checkNativeContract({ extensionPath, cacheFile })).status, 'ok');
+  const { signature, ...unsigned } = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  fs.writeFileSync(cacheFile, JSON.stringify(unsigned));
+  assert.equal((await checkNativeContract({ extensionPath, cacheFile })).reused, false);
+  assert.equal(JSON.parse(fs.readFileSync(cacheFile, 'utf8')).signature, signature);
 });
 
 test('each artifact is scanned exactly once for both marker tiers', async () => {

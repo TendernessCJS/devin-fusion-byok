@@ -34,4 +34,12 @@ function buildCliEnvironment({ proxyConfig, original = {} }) {
   return desired;
 }
 
-module.exports = { buildCliEnvironment };
+function readCliEnvironmentUrl(workspace) {
+  try {
+    const settings = workspace.getConfiguration('devin.acp');
+    const env = workspace.isTrusted === false ? settings.inspect('agentEnv')?.globalValue : settings.get('agentEnv');
+    return env?.['devin-cli']?.WINDSURF_API_SERVER_URL ?? null;
+  } catch { return null; }
+}
+
+module.exports = { buildCliEnvironment, readCliEnvironmentUrl };

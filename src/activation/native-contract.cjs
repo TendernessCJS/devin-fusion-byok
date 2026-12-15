@@ -49,7 +49,7 @@ const CHUNK = 4 * 1024 * 1024;
 const OVERLAP = 64;
 const SIZE_CAP = 400 * 1024 * 1024;
 // Bump when markers or cache semantics change.
-const PROBE_VERSION = 16;
+const PROBE_VERSION = 17;
 const MIN_DESKTOP_VERSION = '3.17.16';
 
 const ARTIFACT_KEYS = ['cli', 'desktop', 'acp', 'exthost'];
@@ -88,7 +88,7 @@ function artifacts(extensionPath) {
 }
 
 // Shared artifact classification for the probe and the release report:
-// `stat` carries the usable artifacts (size/mtime keying), `missing` the
+// `stat` carries the usable artifacts (size, timestamps and file identity), `missing` the
 // structural drift entries for the non-critical bundles, and `code` the first
 // critical cli problem. Scanning continues past a critical error so the
 // report can still describe the remaining layout.
@@ -102,7 +102,7 @@ function inspectArtifacts(extensionPath) {
     try { st = fs.statSync(files[key]); } catch {}
     const absent = !st || !st.isFile();
     const oversized = st && st.isFile() && st.size > SIZE_CAP;
-    if (!absent && !oversized) { stat[key] = [st.size, st.mtimeMs]; continue; }
+    if (!absent && !oversized) { stat[key] = [st.size, st.mtimeMs, st.ctimeMs, st.dev, st.ino]; continue; }
     const artifactCode = absent ? 'artifact-missing' : 'too-large';
     if (key === 'cli') { code ||= artifactCode; continue; }
     missing[key] = [artifactCode];
@@ -198,7 +198,8 @@ async function checkNativeContract({ extensionPath, cacheFile, log = () => {}, p
     let cache = null;
     try { cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8')); } catch {}
     const cacheOk = cache && cache.probe === PROBE_VERSION && (cache.status === 'ok' || cache.status === 'drift') &&
-      appVersion !== null && cache.appVersion === appVersion;
+      appVersion !== null && cache.appVersion === appVersion &&
+      typeof cache.signature === 'string' && cache.signature.length > 0;
     if (cacheOk && cache.stat && JSON.stringify(cache.stat) === JSON.stringify(stat)) {
       return { status: cache.status, reused: true, appVersion: cache.appVersion,
         missing: cache.missing || {}, informational: cache.informational || {} };
@@ -239,4 +240,4 @@ async function checkNativeContract({ extensionPath, cacheFile, log = () => {}, p
   }
 }
 
-module.exports = { PROBE_VERSION, MIN_DESKTOP_VERSION, desktopSupport, appVersionOf, REQUIRED, INFORMATIONAL, artifacts, inspectArtifacts, authStoreStatus, sha256, scanMarkers, checkNativeContract };
+module.exports = { PROBE_VERSION, MIN_DESKTOP_VERSION, desktopSupport, appVersionOf, REQUIRED, INFORMATIONAL, ARTIFACT_KEYS, findAppRoot, artifacts, inspectArtifacts, authStoreStatus, sha256, scanMarkers, checkNativeContract };

@@ -9,7 +9,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const http = require('node:http');
-const { PROBE_VERSION } = require('../src/activation/native-contract.cjs');
+const { PROBE_VERSION, ARTIFACT_KEYS, findAppRoot } = require('../src/activation/native-contract.cjs');
 
 const DEFAULT_EXT = '/Applications/Devin.app/Contents/Resources/app/extensions/windsurf';
 const DEFAULT_STORAGE = path.join(os.homedir(), 'Library/Application Support/Devin/User/globalStorage/local.devin-fusion-byok');
@@ -17,11 +17,20 @@ const REPO = path.join(__dirname, '..');
 const EXT_HOME = path.join(os.homedir(), '.devin/extensions');
 const TEST_FILES = ['test/installed-acp.test.cjs', 'test/goal-idle-regression.test.cjs',
   'test/catalog-emit.test.cjs', 'test/role-exclusions.test.cjs',
-  'test/catalog-augment.test.cjs', 'test/native-models-sync.test.cjs'];
+  'test/catalog-augment.test.cjs', 'test/native-models-sync.test.cjs', 'test/native-field-contract.test.cjs'];
 const LOG_FIELDS = new Set(['event', 'time', 'model', 'status', 'rpc', 'models', 'matrix',
   'beforeOwn', 'afterOwn', 'mismatch', 'unparsable', 'oversize', 'reasons', 'name',
   'declaredCount', 'phase', 'instanceId', 'path', 'lead', 'sidekick', 'durationMs']);
 const NATIVE_CHAT_KEYS = new Set(['event', 'time', 'instanceId', 'rpc', 'status', 'durationMs']);
+const CATALOG_SKIP_CODES = new Set(['shape-unrecognized', 'transform-failed']);
+function catalogRewriteFailed(event) {
+  return event.event === 'catalog-error' || (event.event === 'catalog' && CATALOG_SKIP_CODES.has(event.skipped));
+}
+function contractReportSignature(report) {
+  const hashes = ARTIFACT_KEYS.map(key => report?.artifacts?.[key]?.sha256);
+  return hashes.every(hash => typeof hash === 'string' && /^[0-9a-f]{64}$/.test(hash)) ?
+    ARTIFACT_KEYS.map((key, index) => `${key}=${hashes[index]}`).join(':') : null;
+}
 
 // ---------- pure functions (unit-testable) ----------
 
@@ -39,6 +48,7 @@ function parseLogLines(text, hours, now) {
     if (record.event === 'native-chat' && !validNativeChat(record)) continue;
     const projected = {};
     for (const key of LOG_FIELDS) if (key in record) projected[key] = record[key];
+    if (record.event === 'catalog' && CATALOG_SKIP_CODES.has(record.skipped)) projected.skipped = record.skipped;
     events.push(projected);
   }
   return events;
@@ -81,6 +91,7 @@ function readRuntimeLog(logPath) {
 function aggregateLog(events) {
   const chatStatus = {}, chatModel = {}, nativeChatStatus = {};
   let requestErrors = 0, chatErrors = 0, replayFailed = 0, forwardTimeouts = 0, forwardFailed = 0, unparsable = 0;
+  let catalogRewriteFailures = 0;
   // Keep the JSON field name: this counts complete responses, not HTTP successes.
   let nativeChatOk = 0;
   const replayReasons = {}, toolNames = [], forwardFailedPhases = [];
@@ -116,12 +127,13 @@ function aggregateLog(events) {
         nativeChatStatus[String(e.status)] = (nativeChatStatus[String(e.status)] || 0) + 1;
         break;
     }
+    if (catalogRewriteFailed(e)) catalogRewriteFailures++;
     if (e.unparsable) unparsable++;
   }
   const chatTotal = Object.values(chatStatus).reduce((a, b) => a + b, 0);
   return { total: events.length, chatTotal, chatStatus, chatModel, requestErrors, chatErrors,
     replayFailed, replayReasons, toolNames, forwardTimeouts, forwardFailed, forwardFailedPhases, lastCatalog, unparsable,
-    nativeChatOk, nativeChatStatus };
+    catalogRewriteFailures, nativeChatOk, nativeChatStatus };
 }
 
 function evaluateLog(agg) {
@@ -145,6 +157,7 @@ function evaluateLog(agg) {
   const nonOk = Object.fromEntries(Object.entries(agg.chatStatus).filter(([k]) => k !== '200'));
   if (Object.keys(nonOk).length) warns.push(`chat-complete 非 200: ${JSON.stringify(nonOk)}`);
   if (agg.requestErrors > 0) warns.push(`request-error × ${agg.requestErrors}`);
+  if (agg.catalogRewriteFailures) warns.push(`目录改写失败或跳过 × ${agg.catalogRewriteFailures}`);
   if (!agg.lastCatalog) warns.push('窗口内未见目录注入');
   else if (agg.lastCatalog.afterOwn === 0) warns.push('未见 BYOK 条目注入');
   return { infos, warns };
@@ -169,7 +182,10 @@ function evaluateLiveTraffic(events, runtimeVerdict, { requireLive, since } = {}
     else if (event.event === 'chat-complete' || event.event === 'chat-error' || event.event === 'request-error') result.failed++;
     if (validNativeChat(event)) result.nativeChatCompletions++;
   }
+  const catalogRewriteFailures = active.filter(catalogRewriteFailed).length;
+  if (catalogRewriteFailures) result.catalogRewriteFailures = catalogRewriteFailures;
   if (result.failed) return { level: requireLive ? 'FAIL' : 'WARN', message: '当前 backend 观察窗存在推理或请求失败', data: result };
+  if (catalogRewriteFailures) return { level: requireLive ? 'FAIL' : 'WARN', message: '当前 backend 观察窗存在目录改写失败或跳过', data: result };
   if (requireLive === 'fusion') {
     if (!result.fusionAssignments) {
       const suffix = result.nativeChatCompletions ? `，原生 Chat 完整响应 ${result.nativeChatCompletions} 次` : '';
@@ -183,7 +199,7 @@ function evaluateLiveTraffic(events, runtimeVerdict, { requireLive, since } = {}
   return { level: requireLive ? 'PASS' : 'INFO', message: '当前 backend 观察窗已证实 BYOK 完成（不证明 Fusion 角色或模型切换）', data: result };
 }
 
-function evaluateContractCache(cache, appVersion) {
+function evaluateContractCache(cache, appVersion, expectedSignature) {
   const checks = [];
   if (cache === null) {
     checks.push({ level: 'FAIL', message: '扩展从未在该版本上激活（无 native-contract.json）' });
@@ -207,6 +223,8 @@ function evaluateContractCache(cache, appVersion) {
   if (cache.missing && typeof cache.missing === 'object' && Object.keys(cache.missing).length) {
     checks.push({ level: 'FAIL', message: '契约缓存 missing 非空', data: { missing: cache.missing } });
   }
+  if (checks.length === 0 && (!expectedSignature || cache.signature !== expectedSignature))
+    checks.push({ level: 'FAIL', message: '运行期契约缓存与当前产物签名不一致或不可验证;重载 Devin 后复验' });
   if (!checks.length) checks.push({ level: 'PASS', message: `运行期契约缓存 ok(版本 ${cache.appVersion})` });
   return checks;
 }
@@ -384,7 +402,7 @@ async function main() {
   // B. runtime contract cache
   let cache = null;
   try { cache = JSON.parse(fs.readFileSync(path.join(storage, 'native-contract.json'), 'utf8')); } catch {}
-  for (const c of evaluateContractCache(cache, version)) push('contract-cache', c.level, c.message, c.data);
+  for (const c of evaluateContractCache(cache, version, contractReportSignature(report))) push('contract-cache', c.level, c.message, c.data);
 
   // C. installed extension identity
   const repoPkg = JSON.parse(fs.readFileSync(path.join(REPO, 'package.json'), 'utf8'));
@@ -447,12 +465,15 @@ async function main() {
 
   // E. optional narrow tests
   let tests = null;
-  if (withTests) {
-    const run = spawnSync(process.execPath, ['--test', ...TEST_FILES], { cwd: REPO, encoding: 'utf8', maxBuffer: 64 << 20 });
+  const appRoot = findAppRoot(extensionPath);
+  if (withTests && !appRoot) push('tests', 'FAIL', '无法定位产物根目录,不能运行契约窄测');
+  else if (withTests) {
+    const run = spawnSync(process.execPath, ['--test', ...TEST_FILES], { cwd: REPO,
+      env: { ...process.env, DFBYOK_TEST_APP_ROOT: appRoot }, encoding: 'utf8', maxBuffer: 64 << 20 });
     const out = run.stdout + run.stderr;
     const num = key => { const m = out.match(new RegExp(`ℹ ${key} (\\d+)`)); return m ? Number(m[1]) : null; };
     tests = { pass: num('pass'), fail: num('fail'), skipped: num('skipped') };
-    if (tests.fail === null) push('tests', 'FAIL', '窄测输出无法解析');
+    if (run.status !== 0 || tests.pass === null || tests.fail === null || tests.skipped === null) push('tests', 'FAIL', '窄测执行失败或输出无法解析');
     else if (tests.fail > 0) push('tests', 'FAIL', `窄测失败 ${tests.fail}`);
     else if (tests.skipped > 0) push('tests', 'FAIL', '测试被跳过,说明 bundle 抽取锚点漂移');
     else push('tests', 'PASS', `窄测 ${tests.pass} 通过 / 0 失败 / 0 跳过`);
@@ -473,4 +494,4 @@ async function main() {
   process.exit(exitCode);
 }
 
-module.exports = { parseLogLines, readRuntimeLog, aggregateLog, evaluateLog, evaluateLiveTraffic, evaluateContractCache, compareTrees, verdictOf, evaluateRuntimeHealth, fetchLiveHealth };
+module.exports = { parseLogLines, readRuntimeLog, aggregateLog, evaluateLog, evaluateLiveTraffic, evaluateContractCache, compareTrees, verdictOf, evaluateRuntimeHealth, fetchLiveHealth, contractReportSignature };

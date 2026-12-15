@@ -150,8 +150,6 @@ function createAcpRegistry(api, { log, scheduler, attachGraceMs = 30000 } = {}) 
     }
     let stack = attachments.get(connector);
     if (attached.length) {
-      everAttached = true;
-      attachCount += 1;
       if (!stack) { stack = []; attachments.set(connector, stack); }
       stack.push(...attached);
     }
@@ -175,6 +173,11 @@ function createAcpRegistry(api, { log, scheduler, attachGraceMs = 30000 } = {}) 
       };
       try { registration.dispose = disposeWrapper; }
       catch { detachConnector(connector); }
+    }
+    if (attached.length && attachments.has(connector)) {
+      everAttached = true;
+      attachCount += 1;
+      for (const layer of attached) { try { layer.registered?.(connector); } catch {} }
     }
     return registration;
   }
@@ -230,12 +233,12 @@ function createAcpRegistry(api, { log, scheduler, attachGraceMs = 30000 } = {}) 
     addLogger(logger) {
       if (typeof logger === 'function') loggers.add(logger);
     },
-    addLayer({ id, priority = 0, attach, detach, update } = {}) {
+    addLayer({ id, priority = 0, attach, detach, update, registered } = {}) {
       if (layers.has(id)) throw new Error(`Duplicate ACP injection layer id: ${id}`);
       if (typeof attach !== 'function' || typeof detach !== 'function') {
         throw new TypeError('ACP injection layers require attach/detach functions');
       }
-      const layer = { id, priority, attach, detach, update, active: true, connectors: new Set() };
+      const layer = { id, priority, attach, detach, update, registered, active: true, connectors: new Set() };
       layers.set(id, layer);
       ensureWrapped();
       armAttachProbe();

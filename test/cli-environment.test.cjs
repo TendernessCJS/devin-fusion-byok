@@ -6,7 +6,7 @@
 // the value it wrote earlier.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { buildCliEnvironment } = require('../src/activation/cli-environment.cjs');
+const { buildCliEnvironment, readCliEnvironmentUrl } = require('../src/activation/cli-environment.cjs');
 
 const BACKEND = 'http://127.0.0.1:39842';
 const tokens = value => String(value).split(',').map(entry => entry.trim()).filter(Boolean);
@@ -74,4 +74,40 @@ test('an invalid policy is rejected by the shared compiler', () => {
     assert.throws(() => buildCliEnvironment({ proxyConfig, original: {} }),
       error => error.code === 'proxy_invalid');
   }
+});
+
+function workspaceFixture({ isTrusted, merged, globalValue, fail }) {
+  const calls = { get: 0, inspect: 0 };
+  return { isTrusted, calls,
+    getConfiguration(section) {
+      assert.equal(section, 'devin.acp');
+      if (fail) throw new Error('configuration unavailable');
+      return {
+        get(key) { calls.get++; assert.equal(key, 'agentEnv'); return merged; },
+        inspect(key) { calls.inspect++; assert.equal(key, 'agentEnv'); return globalValue === undefined ? undefined : { globalValue }; },
+      };
+    } };
+}
+
+test('readCliEnvironmentUrl uses the merged trusted setting', () => {
+  const workspace = workspaceFixture({ isTrusted: true,
+    merged: { 'devin-cli': { WINDSURF_API_SERVER_URL: 'http://merged.example' } },
+    globalValue: { 'devin-cli': { WINDSURF_API_SERVER_URL: 'http://global.example' } } });
+  assert.equal(readCliEnvironmentUrl(workspace), 'http://merged.example');
+  assert.deepEqual(workspace.calls, { get: 1, inspect: 0 });
+});
+
+test('readCliEnvironmentUrl reads only the global value in an untrusted workspace', () => {
+  const workspace = workspaceFixture({ isTrusted: false,
+    merged: { 'devin-cli': { WINDSURF_API_SERVER_URL: 'http://workspace.example' } },
+    globalValue: { 'devin-cli': { WINDSURF_API_SERVER_URL: 'http://global.example' } } });
+  assert.equal(readCliEnvironmentUrl(workspace), 'http://global.example');
+  assert.deepEqual(workspace.calls, { get: 0, inspect: 1 });
+});
+
+test('readCliEnvironmentUrl returns null when configuration or the key is unavailable', () => {
+  assert.equal(readCliEnvironmentUrl(workspaceFixture({ isTrusted: true, merged: undefined })), null);
+  assert.equal(readCliEnvironmentUrl(workspaceFixture({ isTrusted: false, globalValue: undefined })), null);
+  assert.equal(readCliEnvironmentUrl(workspaceFixture({ isTrusted: true, fail: true })), null);
+  assert.equal(readCliEnvironmentUrl(null), null);
 });

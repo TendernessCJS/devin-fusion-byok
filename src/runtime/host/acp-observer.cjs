@@ -54,6 +54,7 @@ function installAcpObserver({ nativeMainPath, log = () => {}, onModels, now = Da
   const records = new Map();
   let attachSeen = false;
   let disposed = false, responses = 0, last = null, lastUpdate = null;
+  let modelResponses = 0, lastModel = null;
   let turns = 0, lastTurn = null;
 
   function observe(response, rpc) {
@@ -62,6 +63,7 @@ function installAcpObserver({ nativeMainPath, log = () => {}, onModels, now = Da
       const counts = modelCounts(response, rpc);
       responses++;
       last = counts;
+      if (counts.modelSelectors > 0) { modelResponses++; lastModel = counts; }
       lastUpdate = rpc;
       try { log('acp-models', counts); } catch (_) { /* Diagnostics cannot affect native requests. */ }
       if (typeof onModels === 'function') { try { onModels(counts); } catch (_) {} }
@@ -146,9 +148,9 @@ function installAcpObserver({ nativeMainPath, log = () => {}, onModels, now = Da
     attach(connection) {
       if (records.has(connection)) return null;
       wrapConnection(connection);
-      if (records.has(connection)) { attachSeen = true; return connection; }
-      return null;
+      return records.has(connection) ? connection : null;
     },
+    registered() { attachSeen = true; },
     detach(connection) {
       const record = records.get(connection);
       if (!record) return;
@@ -163,8 +165,8 @@ function installAcpObserver({ nativeMainPath, log = () => {}, onModels, now = Da
   const handle = {
     get status() {
       return Object.freeze({ state: disposed ? 'disposed' : 'observing', connections: records.size,
-        attached: attachSeen || records.size > 0,
-        responses, last, lastUpdate, turns, lastTurn, shadowed: registry.shadowed() });
+        attached: attachSeen,
+        responses, last, lastUpdate, modelResponses, lastModel, turns, lastTurn, shadowed: registry.shadowed() });
     },
     dispose() {
       if (disposed) return;

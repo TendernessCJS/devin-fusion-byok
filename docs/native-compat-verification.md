@@ -22,13 +22,17 @@
 
 后续源码契约中，宿主上传 `/_runtime/native-models` 只含 `models` 与可选 `revision`；`allowedMode`/`allowedUids` 仅由 backend 对 CLI `GetCliTeamSettings` 的原始观测写入，控制面收到这两个旧字段会在任何 ingest 变更前拒绝。宿主只在身份校验后的读取中采纳该清单，缺失、失败或自相矛盾的读取保留上一次已验证视图；验证过的 backend instance 更换只触发模型载荷重推。该边界由本地合成测试覆盖（三次空观测去抖、错误打断、legacy 字段拒绝、models-only 保留清单、instance 更换重推）；这里不表示当前已安装扩展或 backend 已具备该行为。
 
+### 3.17.20 聚焦 fragment 复核（2026-12-15）
+
+3.17.20 的 9 个聚焦 fragment 全部完成解析，得到 850 条 relations 与 10 条 call-flow 的本地候选证据；它们只用于静态交叉定位，不宣称运行时覆盖。复核确认宿主 connector 仍在私有 `Map` 中、只能钩未来注册；配置读取存在受信 merged scope 与不受信 global-only 之分；隐藏的 local-tools 面显式复用 global `devin-cli` 配置。该次静态取证时仍在运行的是此前已启动的 backend；这段取证不证明新 Electron 已加载代码，重载后的身份和流量需单独验收。
+
 ## 当前复验
 
 一条命令覆盖「静态契约 → 运行期契约缓存 → 已安装扩展身份 → 活 backend 身份/代理就绪 → 运行日志聚合」；日志读取合并保留期内的 `runtime.log` 与 `runtime.log.previous`：
 
 ```bash
 npm run verify                    # 默认 24h 日志窗口
-npm run verify -- --with-tests    # 追加窄测（含从当前 bundle 抽取 ACP 终态判据）
+npm run verify -- --with-tests    # 追加窄测（强制选定 app root，覆盖 ACP 与 protobuf 契约）
 ```
 
 要严格核验当前 backend 的 BYOK 流量，使用带时间窗的实例标记判定：
@@ -38,6 +42,10 @@ npm run verify -- --with-tests --require-live=byok --since='2026-12-11T13:09:00Z
 ```
 
 `--require-live=fusion` 在缺少单独证明的 Lead/Sidekick 角色关联证据时会失败。`native-chat` 统计透传原生 Chat 的完整上游响应（含非 2xx），不代表推理成功，也不能归因到角色或会话。退出码：`FAIL` → 1；仅 `WARN` → 0；`ok` → 0；用法错误 → 2。`--json` 给出同结构的机器可读结果。
+
+运行期契约缓存必须与静态报告里 `cli`/`desktop`/`acp`/`exthost` 四个 keyed artifact hash 依序组成的签名一致；缺 hash、签名缺失或不一致都是不可验证，而不是靠版本号近似放行。`--with-tests` 启动窄测时显式用本次核验的 app root 覆盖环境变量，ACP 与 protobuf 契约都绑定同一产物树，环境里的旧 `DFBYOK_TEST_APP_ROOT` 不会改道。
+
+目录改写的历史窗口口径与严格实例口径分离：`catalog-error` 或已知 `shape-unrecognized`/`transform-failed` 在历史聚合中是 WARN；只有在已验证 backend instance 且处于 `--since` 观察窗内时才使 strict live 判定 FAIL。这个 FAIL 不回填、不重置历史证据，未知 skip 字符串永远不投影。`forward-*` 的 INFO 映射不变。
 
 判定口径不随版本调整：`state-envelope-replay-failed`、`tool-name-unknown`、`forward-timeout` 固定为 INFO——回放未命中是回退而非错误，后两者不阻断请求，把稳态升级成 WARN 只会制造假故障（`test/verify-install.test.cjs` 守着这条映射）。
 

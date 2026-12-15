@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { parseLogLines, readRuntimeLog, aggregateLog, evaluateLog, evaluateLiveTraffic, evaluateContractCache, compareTrees, verdictOf } =
+const { parseLogLines, readRuntimeLog, aggregateLog, evaluateLog, evaluateLiveTraffic, evaluateContractCache, compareTrees, verdictOf, contractReportSignature } =
   require('../scripts/verify-install.cjs');
 const { PROBE_VERSION } = require('../src/activation/native-contract.cjs');
 
@@ -143,6 +143,60 @@ test('live traffic: only valid current Fusion composition in the observation win
   assert.equal(evaluateLiveTraffic(events, LIVE_RUNTIME, { ...options, requireLive: 'byok' }).level, 'PASS');
 });
 
+test('catalog rewrite errors and known skip codes aggregate as warnings without surfacing unknown strings', () => {
+  const hostile = 'shape-unrecognized-adversarial';
+  const events = parseLogLines([
+    line('2026-11-09T11:00:00Z', 'catalog', { rpc: 'GetUserStatus', models: 1, matrix: 1, beforeOwn: 0, afterOwn: 1 }),
+    line('2026-11-09T11:01:00Z', 'catalog', { rpc: 'GetUserStatus', skipped: 'shape-unrecognized' }),
+    line('2026-11-09T11:02:00Z', 'catalog', { rpc: 'GetUserStatus', skipped: 'transform-failed' }),
+    line('2026-11-09T11:03:00Z', 'catalog', { rpc: 'GetUserStatus', skipped: hostile }),
+    line('2026-11-09T11:04:00Z', 'catalog-error', { rpc: 'GetUserStatus' }),
+  ].join('\n'), 24, NOW);
+  const agg = aggregateLog(events);
+  assert.equal(agg.catalogRewriteFailures, 3);
+  assert.ok(evaluateLog(agg).warns.includes('目录改写失败或跳过 × 3'));
+  const rendered = JSON.stringify({ events, agg, warns: evaluateLog(agg).warns });
+  assert.ok(!rendered.includes(hostile), 'unknown or adversarial skip strings never reach projected output');
+});
+
+test('live traffic: current-instance catalog rewrite failures warn relaxed and fail strict with inference counts intact', () => {
+  const events = parseLogLines([
+    line('2026-11-09T11:30:00Z', 'chat-complete', { status: 200, instanceId: 'current' }),
+    line('2026-11-09T11:31:00Z', 'catalog', { rpc: 'GetUserStatus', skipped: 'shape-unrecognized', instanceId: 'current' }),
+  ].join('\n'), 24, NOW);
+  const relaxed = evaluateLiveTraffic(events, LIVE_RUNTIME, { since: since('2026-11-09T11:20:00Z') });
+  assert.equal(relaxed.level, 'WARN');
+  assert.equal(relaxed.data.completed, 1);
+  assert.equal(relaxed.data.failed, 0);
+  assert.equal(relaxed.data.catalogRewriteFailures, 1);
+  const strict = evaluateLiveTraffic(events, LIVE_RUNTIME, { requireLive: 'byok', since: since('2026-11-09T11:20:00Z') });
+  assert.equal(strict.level, 'FAIL');
+  assert.equal(strict.data.completed, 1);
+  assert.equal(strict.data.failed, 0);
+  assert.equal(strict.data.catalogRewriteFailures, 1);
+  const both = evaluateLiveTraffic([...events, { event: 'chat-error', time: '2026-11-09T11:32:00Z', instanceId: 'current' }],
+    LIVE_RUNTIME, { requireLive: 'byok', since: since('2026-11-09T11:20:00Z') });
+  assert.equal(both.level, 'FAIL');
+  assert.equal(both.data.failed, 1);
+  assert.equal(both.data.catalogRewriteFailures, 1);
+});
+
+test('live traffic: unknown skip strings and out-of-scope catalog failures never fail strict verification', () => {
+  const events = parseLogLines([
+    line('2026-11-09T11:25:00Z', 'catalog', { rpc: 'GetUserStatus', skipped: 'shape-unrecognized', instanceId: 'old' }),
+    line('2026-11-09T11:26:00Z', 'catalog', { rpc: 'GetUserStatus', skipped: 'shape-unrecognized' }),
+    line('2026-11-09T11:23:00Z', 'catalog-error', { instanceId: 'current' }),
+    line('2026-11-09T11:29:00Z', 'catalog', { rpc: 'GetUserStatus', skipped: 'not-a-known-skip', instanceId: 'current' }),
+    line('2026-11-09T11:30:00Z', 'chat-complete', { status: 200, instanceId: 'current' }),
+  ].join('\n'), 24, NOW);
+  const verdict = evaluateLiveTraffic(events, LIVE_RUNTIME,
+    { requireLive: 'byok', since: since('2026-11-09T11:24:00Z') });
+  assert.equal(verdict.level, 'PASS');
+  assert.equal(verdict.data.completed, 1);
+  assert.equal(Object.hasOwn(verdict.data, 'catalogRewriteFailures'), false);
+  assert.ok(!JSON.stringify(verdict).includes('not-a-known-skip'));
+});
+
 test('a complete native-chat HTTP 503 counts as a response but never passes strict Fusion', () => {
   const events = parseLogLines([
     nativeChatLine('2026-11-09T11:30:00Z', { status: 503, durationMs: 123 }),
@@ -262,20 +316,44 @@ test('readRuntimeLog combines rotated previous and current logs for live traffic
   assert.equal(readRuntimeLog(logPath), null);
 });
 
-test('a stale contract cache fails; a fresh ok cache passes', () => {
-  const stale = evaluateContractCache({ appVersion: '3.12.17', status: 'ok', missing: {} }, '3.12.32');
+const CONTRACT_HASHES = {
+  cli: 'a'.repeat(64), desktop: 'b'.repeat(64), acp: 'c'.repeat(64), exthost: 'd'.repeat(64),
+};
+const CONTRACT_REPORT = { artifacts: Object.fromEntries(Object.entries(CONTRACT_HASHES).map(([key, sha256]) => [key, { sha256 }])) };
+const CONTRACT_SIGNATURE = contractReportSignature(CONTRACT_REPORT);
+const freshContractCache = signature => ({ appVersion: '3.12.32', status: 'ok', missing: {}, probe: PROBE_VERSION, signature });
+
+test('contract report signatures use the four keyed artifact hashes in order', () => {
+  assert.equal(CONTRACT_SIGNATURE,
+    `cli=${CONTRACT_HASHES.cli}:desktop=${CONTRACT_HASHES.desktop}:acp=${CONTRACT_HASHES.acp}:exthost=${CONTRACT_HASHES.exthost}`);
+  const missingHash = { artifacts: { ...CONTRACT_REPORT.artifacts, exthost: { sha256: null } } };
+  assert.equal(contractReportSignature(missingHash), null);
+  assert.equal(contractReportSignature(null), null);
+});
+
+test('a stale contract cache fails; a fresh ok cache passes only with the current artifact signature', () => {
+  const stale = evaluateContractCache({ appVersion: '3.12.17', status: 'ok', missing: {} }, '3.12.32', CONTRACT_SIGNATURE);
   assert.equal(stale[0].level, 'FAIL');
   assert.match(stale[0].message, /stale:契约缓存在 3\.12\.17,本体已 3\.12\.32;重载 Devin 后复验/);
-  const fresh = evaluateContractCache({ appVersion: '3.12.32', status: 'ok', missing: {}, probe: PROBE_VERSION }, '3.12.32');
+  const fresh = evaluateContractCache(freshContractCache(CONTRACT_SIGNATURE), '3.12.32', CONTRACT_SIGNATURE);
   assert.equal(fresh[0].level, 'PASS');
-  assert.equal(evaluateContractCache(null, '3.12.32')[0].level, 'FAIL');
-  const drift = evaluateContractCache({ appVersion: '3.12.32', status: 'ok', missing: { ls: ['X'] }, probe: PROBE_VERSION }, '3.12.32');
+  assert.equal(evaluateContractCache(null, '3.12.32', CONTRACT_SIGNATURE)[0].level, 'FAIL');
+  const drift = evaluateContractCache({ ...freshContractCache(CONTRACT_SIGNATURE), missing: { ls: ['X'] } }, '3.12.32', CONTRACT_SIGNATURE);
   assert.equal(drift[0].level, 'FAIL');
-  const oldProbe = evaluateContractCache({ appVersion: '3.12.32', status: 'ok', missing: {}, probe: PROBE_VERSION - 1 }, '3.12.32');
+  const oldProbe = evaluateContractCache({ ...freshContractCache(CONTRACT_SIGNATURE), probe: PROBE_VERSION - 1 }, '3.12.32', CONTRACT_SIGNATURE);
   assert.equal(oldProbe[0].level, 'FAIL');
-  const noVersion = evaluateContractCache({ appVersion: '3.12.32', status: 'ok', missing: {} }, null);
+  const noVersion = evaluateContractCache({ appVersion: '3.12.32', status: 'ok', missing: {} }, null, CONTRACT_SIGNATURE);
   assert.equal(noVersion[0].level, 'FAIL');
   assert.match(noVersion[0].message, /无法取得本体版本/);
+  for (const [name, cache, signature] of [
+    ['wrong cache signature', freshContractCache(`cli=${'e'.repeat(64)}`), CONTRACT_SIGNATURE],
+    ['missing cache signature', freshContractCache(undefined), CONTRACT_SIGNATURE],
+    ['missing report hash', freshContractCache(CONTRACT_SIGNATURE), null],
+  ]) {
+    const checks = evaluateContractCache(cache, '3.12.32', signature);
+    assert.equal(checks[0].level, 'FAIL', name);
+    assert.match(checks[0].message, /签名不一致或不可验证/);
+  }
 });
 
 test('verdict and exit-code mapping: fail wins over warn, warn still ok', () => {
