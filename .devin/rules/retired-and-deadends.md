@@ -69,23 +69,17 @@ description: "清理配置键、审「这段代码还活着吗」或疑惑旧字
 
 ## 2026-11-07 退役登记：Devin 3.12.17 断供后的整链删除
 
-- **发布确认链**：`src/activation/catalog-publication.cjs`（协调器）+ `lifecycle.publication`/`createPublication`/`onPublication` 事件面 + 面板「刷新模型目录」按钮 + 注入健康检查 `catalog` 项 + 停用路径的 `drain`/`restore` 验证（`teardown` 的 `{restore}` 形参、`desktop-catalog-restore` 日志、`auth-status.cjs` 的 `emittedOwnUids`/`restoreProbe`/`drainWaiters`/`hasField32`/`isResidual` 与 passthrough 残余扫描）。判据：**版本实测**——3.12.17 全包 3257 个 JS 文件里 `devin.refreshUserStatus` 命令 0 命中，确认链永久停在 `unsupported`，再无发射器可挂。auth-status 的重写 + `collect`/`onNativeModels` 观测 + `shadowed`/`deactivate`/`dispose` 保留——picker 改写面仍活着。
-- **`src/proxy.cjs` compatibility facade**：判据**零消费者**——生产与测试均直接 require `network/proxy-config.cjs`、`update/proxy-transport.cjs`、`network/direct-fetch.cjs`（代理解析直接由 `network/proxy-config.cjs` 提供；`update/proxy-config.cjs` 兼容门面已删除）。
-- **`installed-renderer.cjs` 旧 chat-client 半区**（`loadFamilyPicker`/`loadAcpPicker`/`loadGroupSorter`/`legacyAvailable`/`rendererFile`/`load`）：判据**零消费者 + 版本实测**——四者无引用，且 3.12.17 的 `windsurf-chat-client/index.js` 里 `familyUid`/`catalogMisses` 命中数为 0。webapp bundle 探测仍是唯一探测面。
-- **`cli-cache.cjs` 的 `CACHE_RPC` 表**：判据**零消费者**——且表内含已不存在的 `model_configs_v5` 条目；`rpcFor`/`CACHE_PREFIX_RPC` 保留（生产在用）。
-- **若 Devin 恢复 `devin.refreshUserStatus`**：从 git 历史恢复上述删除（2026-11-07 前的版本含完整实现与测试），不要凭记忆重写。
-- **`src/runtime/host/picker-refresh.cjs`（95 行 + 13 个用例）**：判据**运行期效果为零**——生产硬编码 `lightCommands: []` 使 `run()` 无条件返回，`force()` 全仓零调用。`reloadAcpConnections` 禁令改由 `test/architecture.test.cjs` 守卫（`src/**` 不得出现该字面量）。
-- **6 个死函数（同日删除）**：`catalog/payload.cjs` 的 `protoSidekick`/`jsonSidekick`、`goal/store.cjs` 的 `removeCapability`/`removeCapabilitiesForGoal`、`models/order.cjs` 的 `rankMap`、`panel/goal-view.cjs` 服务端 `statusText`（goalScript 模板内同名客户端函数保留）。判据：**定义后全仓零引用**（交叉扫描确认）。
+- **发布确认链**：`catalog-publication.cjs` 协调器、`lifecycle.publication` 事件面、面板「刷新模型目录」按钮、健康检查 `catalog` 项、停用路径 `drain`/`restore` 验证全部删除。判据：3.12.17 全包 `devin.refreshUserStatus` 命令 0 命中，确认链永久停在 `unsupported`。auth-status 的重写 + 观测 + `shadowed`/`deactivate`/`dispose` 保留——picker 改写面仍活着。**若上游恢复该命令，从 git 历史恢复，不要凭记忆重写。**
+- **`src/proxy.cjs` 兼容门面、`installed-renderer.cjs` 旧 chat-client 半区、`cli-cache.cjs` 的 `CACHE_RPC` 表、`picker-refresh.cjs`、6 个零引用死函数**：均已按「零消费者 + 交叉扫描」判据删除；`reloadAcpConnections` 禁令改由 `test/architecture.test.cjs` 守卫（`src/**` 不得出现该字面量）。
 
 ## 2026-11-10 导出面清理与自更新传输去重
 
-- **81 个零外部引用导出条目（33 文件）已删**：只删 `module.exports` 项，函数全保留。判据=src/test/scripts 交叉零引用 + 无 `module[变量]` 取用，清理后剩 0。反例：`cli-cache.cjs` 的 `rpcFor` 仍被文件内生产代码调用，只是导出多余。
-- **`src/update/transfer.cjs`（新）**：fetch 与 http.request 两条自更新传输原各抄一份「5 跳重定向 + 限长 + abort/timeout」，现合为 `transferBytes(..., { open })`。**`policy.allowedUrl` 保持成员访问**——`test/proxy.test.cjs` 靠替换它打本地假件。净减 48 行；`attachmentUnsupported` 同时收成 `anthropic.cjs` 单份。
-- **个人使用前提下的兼容层清理（同日）**：monitor 的 `schemaVersion` 概念整体删除（本机 5034 行全为 3；`goal/*`、`context-diagnostics` 的同名字段是另一概念，别删）、`pruneRetiredKeys` 删除（退役键已不在配置中，删后旧键只是静默保留）、`fast_context_search` 别名删除（外部 harness 零引用）、4 个无人导入的 re-export 删除（`mergeNativeEntry`/`backend` 三常量/`parseEvent`/`proxyRequestBytes` 门面——本体与 `maskProxy` 在本轮迁测到真实 `download.cjs` 后才删）。
+- **81 个零外部引用导出条目已删**（只删 `module.exports` 项，函数保留）。**`src/update/transfer.cjs`** 合并两条自更新传输为 `transferBytes(..., { open })`；**`policy.allowedUrl` 保持成员访问**（`test/proxy.test.cjs` 靠替换它打假件）。
+- **兼容层清理**：monitor 的 `schemaVersion` 概念已删（`goal/*`、`context-diagnostics` 的同名字段是另一概念，别删）、`pruneRetiredKeys` 已删（旧键只是静默保留）、`fast_context_search` 别名与 4 个无人导入的 re-export 已删。
 
 ## 2026-12-03 退役登记：child-LS 与 refreshUserStatus 标记
 
-- **child-LS 桥接分支**：3.16.11 全 app `setChildLanguageServerInfo`/`ChildLanguageServer`/`worktreeLsGroupInfo` 均 0 命中，API 只剩 `setPort`/`setCsrfToken`/`version`；若上游恢复，从 git 历史恢复桥接并补回归。
+- **child-LS 桥接分支**：3.16.11 全 app 相关符号 0 命中，API 只剩 `setPort`/`setCsrfToken`/`version`；若上游恢复，从 git 历史恢复桥接并补回归。
 - **desktop `devin.refreshUserStatus` informational**：命令自 3.12.17 删除且插件零调用，标记永久缺席、零决策价值；lifecycle 零调用断言保留。
 
 ## 2026-12-11 退役登记：Devin 3.17.16 移除 legacy Language Server 面
