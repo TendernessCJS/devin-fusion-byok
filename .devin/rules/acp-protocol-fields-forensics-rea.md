@@ -65,6 +65,13 @@ description: REA 原生面与 JS 语义图的能力边界与预算实测——�
 - member-mutation alias states 默认门槛为 `524288`；CLI 按次提高用环境变量 `REA_JAVASCRIPT_MEMBER_MUTATION_ALIAS_STATES`（放在单次调用环境，不写持久配置）。`1048576` + `max_heap_mb:8192` + `analysis_timeout_ms:180000` 也已试过：进程 exit 0，但成员变更阶段仍超限，retained call-flow 为 0；不要把 exit 0 当完成证明。
 - 优先使用聚焦、未执行的 fragments 取证：每个 fragment 记录原始路径、sha256 与字节范围、wrapper 出处，并用跨模块静态锚点互证；这种证据只能证明静态结构，不能声称运行时行为或完整性。
 
+## 聚焦 fragment 的切取方法（3.17.21 复核实测，2026-12-16）
+
+- **任意字节窗口不是语法单元**：±700 字节窗口直接喂 REA 会 12/12 解析失败，这种证据无价值。必须先按模块边界切。
+- **webpack 模块边界定位**：本仓目标 bundle 的模块头是 `,NNN(e,t,n){` / `,NNN(e,t){`（对象方法速写，非箭头函数），模块尾是下一个 `},NNN(...){ ` 的 `}`。从锚点向后扫 200 KB 找最后一个模块头、向前扫找下一个模块头即得完整模块；包成 `var __m={<module>};` 后用 `node --check` 验证语法再喂 REA。class 不在模块头内的（如 exthost `var xv=class{`）可用朴素大括号扫描切类体，同样 `node --check` 把关。
+- 按此法切的 4 个模块（2.9–22 KB）REA 7.1.0 默认预算全部解析成功、0 失败、视图内覆盖完整——**不需要**提高 alias/heap/timeout 预算；预算问题只存在于整包分析。
+- manifest 必须记录：产物绝对路径、锚点字符串与偏移、`range` 起止、切片 sha256；证据目录放 `/private/tmp` 属临时留档，引用时注明非永久。
+
 ## 逐版本复核（3.11.228 / 3.12.28，结论）
 
 - 两个版本的产物复核均未发现字段号变化；有界产物分析的具体中间步骤已删。字段号以 `acp-protocol-fields.md` 与 `acp-protocol-fields-forensics.md` 的现行表为准。

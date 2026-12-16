@@ -26,6 +26,19 @@
 
 3.17.20 的 9 个聚焦 fragment 全部完成解析，得到 850 条 relations 与 10 条 call-flow 的本地候选证据；它们只用于静态交叉定位，不宣称运行时覆盖。复核确认宿主 connector 仍在私有 `Map` 中、只能钩未来注册；配置读取存在受信 merged scope 与不受信 global-only 之分；隐藏的 local-tools 面显式复用 global `devin-cli` 配置。该次静态取证时仍在运行的是此前已启动的 backend；这段取证不证明新 Electron 已加载代码，重载后的身份和流量需单独验收。
 
+### 3.17.21 复验（2026-12-16）
+
+| 产物 | 字节 | sha256 |
+| --- | --- | --- |
+| cli | 237,375,632 | `d3643b5b30f7d9380b167313dd63bba9fc89dfd986f30d7dc954f182968f3b84` |
+| desktop | 23,882,213 | `2c8a679c9736d40f8888cfa034951439a4ad8b8d9328ab2861f711735d55804e` |
+| acp | 6,520,108 | `6ce32fea84caf9f861ec4fa5ce34c249f09bd28a9121d0c485d8345613041f59` |
+| exthost | 2,645,833 | `e7b4b43617722877c1d14fe8afce64a90e787e660dec107e8ee9fec3acbb45f4` |
+
+- 官方 changelog 仅一条修复：Home composer 组织选择器切换。desktop/acp/exthost 字节数与 3.17.20 完全相同（原位小补丁形态），cli 收缩约 50 KB；全部 REQUIRED 标记命中，探针 `status: ok`。
+- 聚焦 fragment 复核：按 webpack 模块边界切出 4 个完整模块（acp 注册连接器 / local-tools / spawn 链、exthost ExtHostWindsurfAcp 注册面），REA 7.1.0 全部解析成功、0 失败。三条链路结构与 3.17.20 一致：connector 仍在宿主私有 `_connectors` Map、constructor 内 `registerConnection(this)`；`agentEnv` 受信 `.get(this.id)` / 不受信 `inspect(this.id)?.globalValue`，local-tools 仍显式读 `devin-cli` globalValue；`spawnChild` 合并 `env:{...process.env, ...connectorEnv, WINDSURF_EXT_HOST_PID}`。证据 manifest 在 `/private/tmp/rea-3.17.21-impact.mGbuCV/`（临时目录，非永久留档）。
+- 运行验收：标准 `verdict ok`，窄测 164 通过 / 0 失败；backend 未随应用更新重启（昨天 12:21 的 PID 1964 仍在服务），新扩展宿主激活链路 `proxy-push`/`upstream-push`/`native-push` 正常，`acp-models` 观测 `modelSelectors=1`。观察窗内唯一失败是 deepseek 供应商 402 配额错误，与升级无关。
+
 ## 当前复验
 
 一条命令覆盖「静态契约 → 运行期契约缓存 → 已安装扩展身份 → 活 backend 身份/代理就绪 → 运行日志聚合」；日志读取合并保留期内的 `runtime.log` 与 `runtime.log.previous`：
