@@ -1,6 +1,8 @@
 'use strict';
 const { directFetch } = require('../network/direct-fetch.cjs');
-const { ModelDiscoveryError } = require('./discovery-error.cjs');
+const { ModelDiscoveryError, discoveryFailure } = require('./discovery-error.cjs');
+
+const MAX_PAGE_BYTES = 4 * 1024 * 1024, MAX_LIST_BYTES = 16 * 1024 * 1024, MAX_MODELS = 20000, MAX_PAGES = 20;
 
 // Model lists arrive in one of two shapes: the OpenAI body itself, or that body
 // wrapped in the gateway's own envelope ({code, message, data: {object, data}}).
@@ -35,7 +37,29 @@ function reasoningSupport(info) {
   }
   return null;
 }
-async function discover(provider, { request = directFetch } = {}) {
+async function readBody(body, maxBytes, signal) {
+  if (!body) throw new SyntaxError('Missing model list body');
+  const reader = body.getReader(), chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) throw discoveryFailure('model_discovery_limit');
+      chunks.push(Buffer.from(value));
+    }
+    return { json: JSON.parse(Buffer.concat(chunks, size).toString('utf8')), size };
+  } catch (error) {
+    void reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
+async function discover(provider, { request = directFetch, signal: callerSignal, timeoutMs = 45000 } = {}) {
   const anthropic = provider.apiFormat === 'anthropic';
   const base = anthropic ? { 'anthropic-version': '2023-06-01', 'x-api-key': provider.apiKey } : { Authorization: 'Bearer ' + provider.apiKey };
   // The override decouples the discovery endpoint from the chat endpoint
@@ -48,28 +72,54 @@ async function discover(provider, { request = directFetch } = {}) {
   const headers = override
     ? { ...base, Authorization: 'Bearer ' + provider.apiKey, 'x-api-key': provider.apiKey }
     : base;
+  const budget = AbortSignal.timeout(timeoutMs);
+  const signal = callerSignal ? AbortSignal.any([callerSignal, budget]) : budget;
   const listed = [];
-  let after = null;
-  // Anthropic's /models is paginated; OpenAI-compatible providers return a single page.
-  for (let page = 0; page < 20; page++) {
-    const url = new URL(override || provider.baseUrl.replace(/\/$/, '') + '/models');
-    if (!['http:', 'https:'].includes(url.protocol)) throw new Error('API 地址必须以 http:// 或 https:// 开头'); // i18n-data: matched by activation/errors.cjs safeError
-    // A derived endpoint takes the anthropic page size. An explicit override is
-    // requested verbatim on its first page, so the address the user typed is what
-    // goes on the wire; after_id is only added once the response itself declares
-    // a further page, which is exactly when the parameter is meaningful.
-    if (anthropic) {
-      if (!override) url.searchParams.set('limit', '1000');
-      if (after) url.searchParams.set('after_id', after);
+  const seenCursors = new Set();
+  let after = null, remainingBytes = MAX_LIST_BYTES, pageSignalAborted = false;
+  try {
+    // Anthropic's /models is paginated; OpenAI-compatible providers return a single page.
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const url = new URL(override || provider.baseUrl.replace(/\/$/, '') + '/models');
+      if (!['http:', 'https:'].includes(url.protocol)) throw new Error('API 地址必须以 http:// 或 https:// 开头'); // i18n-data: matched by activation/errors.cjs safeError
+      // A derived endpoint takes the anthropic page size. An explicit override is
+      // requested verbatim on its first page, so the address the user typed is what
+      // goes on the wire; after_id is only added once the response itself declares
+      // a further page, which is exactly when the parameter is meaningful.
+      if (anthropic) {
+        if (!override) url.searchParams.set('limit', '1000');
+        if (after) url.searchParams.set('after_id', after);
+      }
+      const pageSignal = AbortSignal.any([signal, AbortSignal.timeout(20000)]);
+      let response, body;
+      try {
+        response = await request(url, { headers, redirect: 'error', signal: pageSignal });
+        if (!response.ok) {
+          void response.body?.cancel().catch(() => {});
+          throw new ModelDiscoveryError(response.status);
+        }
+        body = await readBody(response.body, Math.min(MAX_PAGE_BYTES, remainingBytes), pageSignal);
+      } catch (error) {
+        if (pageSignal.aborted && (error?.name === 'TimeoutError' || error?.name === 'AbortError')) pageSignalAborted = true;
+        throw error;
+      }
+      remainingBytes -= body.size;
+      const json = body.json;
+      const list = modelList(json);
+      if (!list) throw new Error('API 未返回模型列表'); // i18n-data: matched by activation/errors.cjs safeError
+      if (list.length > MAX_MODELS - listed.length) throw discoveryFailure('model_discovery_limit');
+      for (const entry of list) listed.push(entry);
+      const meta = Array.isArray(json?.data) ? json : json.data;
+      if (!anthropic || !meta?.has_more) break;
+      const cursor = typeof meta.last_id === 'string' ? meta.last_id : '';
+      if (!cursor || seenCursors.has(cursor) || page + 1 >= MAX_PAGES) throw discoveryFailure('model_discovery_incomplete');
+      seenCursors.add(cursor);
+      after = cursor;
     }
-    const response = await request(url, { headers, redirect: 'error', signal: AbortSignal.timeout(20000) });
-    if (!response.ok) throw new ModelDiscoveryError(response.status);
-    const json = await response.json();
-    const list = modelList(json);
-    if (!list) throw new Error('API 未返回模型列表'); // i18n-data: matched by activation/errors.cjs safeError
-    listed.push(...list);
-    if (!anthropic || !json.has_more || typeof json.last_id !== 'string' || json.last_id === after) break;
-    after = json.last_id;
+  } catch (error) {
+    if (!callerSignal?.aborted && (budget.aborted || pageSignalAborted))
+      throw discoveryFailure('model_discovery_timeout');
+    throw error;
   }
   const old = new Map(provider.models.map(m => [m.id, m]));
   const limits = new Map(listed.filter(m => m && typeof m.id === 'string').map(m => [m.id, m]));

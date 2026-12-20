@@ -60,59 +60,74 @@ function remoteProgram(port, rootId, strict, service) {
   });
   let failed = false; req.on('timeout', () => req.destroy()); req.on('error', () => { if (!failed) { failed = true; listen(); } });
 }
-function createRemoteTunnelManager({ workspace, vscode, root, port = PORT, isEnabled = () => true, log = () => {} }) {
+function createRemoteTunnelManager({ workspace, vscode, root, port = PORT, isEnabled = () => true, log = () => {}, startupTimeoutMs = 15000, onCurrentTunnelLost = () => {} }) {
   const entries = new Map(); let disposed = false, lastResolvedAuthority;
   function frame(type, id, data = Buffer.alloc(0)) { const h = Buffer.alloc(9); h[0] = type; h.writeUInt32BE(id, 1); h.writeUInt32BE(data.length, 5); return Buffer.concat([h, data]); }
-  function close(entry) {
+  function close(entry, reason = 'remote_tunnel_disposed') {
     if (entry.closed) return; entry.closed = true;
+    clearTimeout(entry.timer);
+    entry.reject?.(reason instanceof Error ? reason : new Error(reason));
+    entry.resolve = entry.reject = undefined;
     for (const socket of entry.sockets.values()) socket.destroy(); entry.sockets.clear();
-    entry.subscription?.dispose(); entry.stderrSubscription?.dispose();
+    try { entry.subscription?.dispose(); } catch {}
+    try { entry.stderrSubscription?.dispose(); } catch {}
     try { entry.child?.stdin.end(); } catch {}
     if (entries.get(entry.authority) === entry) entries.delete(entry.authority);
+    try {
+      if (entry.mode === 'stdio' && !disposed && isEnabled() && entry.authority === currentAuthority()) onCurrentTunnelLost();
+    } catch {}
   }
   async function start(entry) {
     let identity;
     try { identity = JSON.parse(fs.readFileSync(controlFile(root), 'utf8')); } catch { throw new Error('runtime_identity_unavailable'); }
     if (typeof identity?.rootId !== 'string' || !identity.rootId) throw new Error('runtime_identity_unavailable');
     const server = await workspace.getRemoteExecServer(entry.authority, { reconnection: false, quiet: true, mayPrompt: () => false });
+    if (entry.closed) return;
     if (!server || disposed || !isEnabled()) throw new Error('remote_exec_unavailable');
     const script = `(${remoteProgram.toString()})(${JSON.stringify(port)},${JSON.stringify(identity.rootId)},${entry.strict},${JSON.stringify(SERVICE)});`;
     const shell = 'for n in "$(dirname "$VSCODE_CLI_EXE")"/bin/*/node "$HOME"/.devin-server/bin/*/node; do if [ -x "$n" ]; then exec "$n" -e "$1"; fi; done; exec node -e "$1"';
-    const child = await server.spawn('sh', ['-c', shell, 'sh', script]); entry.child = child;
-    if (disposed || !isEnabled() || entry.closed) { try { child.stdin.end(); } catch {} close(entry); throw new Error('remote_tunnel_disposed'); }
+    const child = await server.spawn('sh', ['-c', shell, 'sh', script]);
+    if (disposed || !isEnabled() || entry.closed) { try { child.stdin.end(); } catch {} close(entry); return; }
+    entry.child = child;
     let input = Buffer.alloc(0), ready = false;
-    return await new Promise((resolve, reject) => {
-      let settled = false;
-      const fail = code => { if (!settled) { settled = true; reject(new Error(code)); } close(entry); };
-      const timeout = setTimeout(() => fail('remote_tunnel_timeout'), 15000); timeout.unref?.();
-      const send = (type, id, data) => { if (!entry.closed) try { child.stdin.write(frame(type, id, data)); } catch { close(entry); } };
-      entry.subscription = child.stdout.onDidReceiveMessage(chunk => {
-        input = Buffer.concat([input, Buffer.from(chunk)]);
-        if (!ready) {
-          const end = input.indexOf(10); if (end < 0) { if (input.length > 1024) fail('remote_tunnel_bad_ready'); return; }
-          const line = input.subarray(0, end).toString().trim(); input = input.subarray(end + 1);
-          const match = /^READY:(\d+):(direct|stdio)$/.exec(line);
-          if (!match || +match[1] < 1 || +match[1] > 65535 || (entry.strict && +match[1] !== port)) { fail(line.startsWith('ERROR:') ? line.slice(6) : 'remote_tunnel_bad_ready'); return; }
-          ready = true; entry.port = +match[1]; entry.mode = match[2]; clearTimeout(timeout); settled = true;
-          if (entry.mode === 'direct') close(entry);
-          resolve(entry.port);
+    const send = (type, id, data) => { if (!entry.closed) try { child.stdin.write(frame(type, id, data)); } catch { close(entry); } };
+    const subscription = child.stdout.onDidReceiveMessage(chunk => {
+      if (entry.closed) return;
+      input = Buffer.concat([input, Buffer.from(chunk)]);
+      if (!ready) {
+        const end = input.indexOf(10); if (end < 0) { if (input.length > 1024) close(entry, 'remote_tunnel_bad_ready'); return; }
+        const line = input.subarray(0, end).toString().trim(); input = input.subarray(end + 1);
+        const match = /^READY:(\d+):(direct|stdio)$/.exec(line);
+        if (!match || +match[1] < 1 || +match[1] > 65535 || (entry.strict && +match[1] !== port)) {
+          close(entry, line.startsWith('ERROR:') ? line.slice(6) : 'remote_tunnel_bad_ready'); return;
         }
-        if (entry.mode !== 'stdio') return;
-        while (input.length >= 9) {
-          const type = input[0], id = input.readUInt32BE(1), length = input.readUInt32BE(5);
-          if (length > 1024 * 1024) { close(entry); return; }
-          if (input.length < 9 + length) return;
-          const body = input.subarray(9, 9 + length); input = input.subarray(9 + length);
-          if (type === 1 && !entry.sockets.has(id)) {
-            const socket = net.connect({ host: '127.0.0.1', port, allowHalfOpen: true }); entry.sockets.set(id, socket);
-            socket.on('data', data => send(2, id, data)); socket.on('end', () => send(3, id)); socket.on('error', () => {});
-            socket.on('close', () => { entry.sockets.delete(id); send(4, id); });
-          } else { const socket = entry.sockets.get(id); if (!socket) continue; if (type === 2) socket.write(body); else if (type === 3) socket.end(); else if (type === 4) socket.destroy(); }
-        }
-      });
-      entry.stderrSubscription = child.stderr?.onDidReceiveMessage?.(() => {});
-      Promise.resolve(child.onExit).then(() => { clearTimeout(timeout); if (!settled) fail('remote_tunnel_exited'); else close(entry); }, () => { clearTimeout(timeout); fail('remote_tunnel_exited'); });
+        ready = true; entry.port = +match[1]; entry.mode = match[2];
+        clearTimeout(entry.timer);
+        const resolve = entry.resolve;
+        entry.resolve = entry.reject = undefined;
+        if (entry.mode === 'direct') close(entry);
+        resolve(entry.port);
+      }
+      if (entry.mode !== 'stdio') return;
+      while (input.length >= 9) {
+        const type = input[0], id = input.readUInt32BE(1), length = input.readUInt32BE(5);
+        if (length > 1024 * 1024) { close(entry); return; }
+        if (input.length < 9 + length) return;
+        const body = input.subarray(9, 9 + length); input = input.subarray(9 + length);
+        if (type === 1 && !entry.sockets.has(id)) {
+          const socket = net.connect({ host: '127.0.0.1', port, allowHalfOpen: true }); entry.sockets.set(id, socket);
+          socket.on('data', data => send(2, id, data)); socket.on('end', () => send(3, id)); socket.on('error', () => {});
+          socket.on('close', () => { entry.sockets.delete(id); send(4, id); });
+        } else { const socket = entry.sockets.get(id); if (!socket) continue; if (type === 2) socket.write(body); else if (type === 3) socket.end(); else if (type === 4) socket.destroy(); }
+      }
     });
+    if (entry.closed) {
+      try { subscription?.dispose(); } catch {}
+    } else {
+      entry.subscription = subscription;
+      entry.stderrSubscription = child.stderr?.onDidReceiveMessage?.(() => {});
+    }
+    Promise.resolve(child.onExit).then(() => close(entry, 'remote_tunnel_exited'), () => close(entry, 'remote_tunnel_exited'));
   }
   function ensureTunnel(authority, { strictPort = false } = {}) {
     if (disposed || !isEnabled()) return Promise.reject(new Error('remote_tunnel_disabled'));
@@ -120,7 +135,11 @@ function createRemoteTunnelManager({ workspace, vscode, root, port = PORT, isEna
     const existing = entries.get(authority);
     if (existing) return existing.promise.then(value => { if (strictPort && value !== port) throw new Error('port_in_use'); return value; });
     const entry = { authority, strict: strictPort, sockets: new Map(), closed: false }; entries.set(authority, entry);
-    entry.promise = start(entry).catch(error => { close(entry); throw error; }); return entry.promise;
+    entry.promise = new Promise((resolve, reject) => { entry.resolve = resolve; entry.reject = reject; });
+    entry.timer = setTimeout(() => close(entry, 'remote_tunnel_timeout'), startupTimeoutMs);
+    entry.timer.unref?.();
+    void start(entry).catch(error => close(entry, error));
+    return entry.promise;
   }
   function currentAuthority() {
     const uris = [vscode.workspace?.workspaceFile, ...(vscode.workspace?.workspaceFolders || []).map(folder => folder.uri)];
@@ -140,7 +159,7 @@ function createRemoteTunnelManager({ workspace, vscode, root, port = PORT, isEna
 // loaded, while the exec-server tunnel needs that API. Each segment rolls back
 // only the wrappers it installed and never throws — a host with no usable path
 // reports `errors` instead of leaving the remote CLI pointed at a dead port.
-function installRemoteSupport({ vscode, nativeMainPath, opensshMainPath, wslMainPath, root, port = PORT, isEnabled = () => true, log = () => {} }) {
+function installRemoteSupport({ vscode, nativeMainPath, opensshMainPath, wslMainPath, root, port = PORT, isEnabled = () => true, log = () => {}, startupTimeoutMs, onCurrentTunnelLost }) {
   const restores = [], errors = [];
   let manager, sshForward = false, tunnel = false, resolverWrapped = false;
   function wrap(obj, key, make) { const original = obj?.[key]; if (typeof original !== 'function') return; const descriptor = Object.getOwnPropertyDescriptor(obj, key), wrapper = make(original); obj[key] = wrapper; restores.push(() => { if (obj[key] === wrapper) { if (descriptor) Object.defineProperty(obj, key, descriptor); else delete obj[key]; } }); }
@@ -181,7 +200,7 @@ function installRemoteSupport({ vscode, nativeMainPath, opensshMainPath, wslMain
     // a host without it cannot tunnel, but its resolver can still be wrapped.
     const execApi = typeof workspace?.getRemoteExecServer === 'function';
     const installed = execApi
-      ? createRemoteTunnelManager({ workspace, vscode, root, port, isEnabled, log })
+      ? createRemoteTunnelManager({ workspace, vscode, root, port, isEnabled, log, startupTimeoutMs, onCurrentTunnelLost })
       : stubManager();
     const workspaces = new Set([workspace]);
     if (wslMainPath) workspaces.add(createRequire(wslMainPath)('vscode').workspace);

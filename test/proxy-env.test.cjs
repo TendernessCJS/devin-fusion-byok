@@ -19,6 +19,7 @@ const { isCloudRemote } = require('../src/activation/remote-support.cjs');
 
 const filename = path.resolve(__dirname, '../src/activation/enable.cjs');
 const PORT = 39842;
+const readyRuntime = { proxyProtocol: 1, proxyReady: true, upstreamProtocol: 2, upstreamReady: true };
 
 // Minimal installEnable fixture: every relative require that enable() touches
 // is stubbed except owned-settings.cjs (it only writes a receipt file inside
@@ -96,6 +97,11 @@ function fixture(t, options = {}) {
       if (options.pushImpl) return options.pushImpl({ config: proxyConfig, call: pushed.length });
       return options.pushProxy ? options.pushProxy({ config: proxyConfig }) : { ok: true, ready: true };
     } },
+    '../runtime/host/upstream.cjs': { pushUpstream: async () => ({ ok: true }) },
+    './effective-origin.cjs': {
+      resolveEffectiveOrigin: () => ({ origin: null, source: 'auth-status' }),
+      resolveEffectiveOriginWhenAvailable: async () => ({ origin: null, source: 'auth-status' }),
+    },
     './remote-support.cjs': {
       isCloudRemote,
       discoverRemoteMain: () => null,
@@ -112,7 +118,7 @@ function fixture(t, options = {}) {
     './backend-handshake.cjs': { ensureBackend: args => {
       if (options.ensureBackendImpl) return options.ensureBackendImpl(args);
       args.onCompatibleRuntime?.({ version: 'test' });
-      return Promise.resolve();
+      return Promise.resolve({ version: 'test', ...readyRuntime });
     } },
   } });
   // The proxy source falls back to the process environment; fixtures pin an
@@ -236,12 +242,12 @@ test('a proxy-ready compatible health releases early, and the new backend forces
     setImmediate(() => onCompatibleRuntime?.(compatibleHealth));
     return gate.promise;
   } });
-  compatibleHealth = { version: 'test', proxyProtocol: 1, proxyReady: true };
+  compatibleHealth = { version: 'test', ...readyRuntime };
   const enabling = f.session().ensureEnabled();
   await until(() => f.pushed.length === 1, 'first push on the old instance');
   // The replacement backend arrives cold: the dedupe key belongs to the old
   // instance, so an identical config still posts again.
-  gate.resolve({ version: 'test' });
+  gate.resolve({ version: 'test', ...readyRuntime });
   await enabling;
   await until(() => f.pushed.length === 2, 'forced re-push onto the new instance');
   assert.equal(f.pushed[1].config.httpProxy, f.pushed[0].config.httpProxy);
@@ -250,7 +256,7 @@ test('a proxy-ready compatible health releases early, and the new backend forces
 test('an incompatible-protocol old backend does not release enable() before the upgrade finishes', async t => {
   const gate = deferred();
   const f = fixture(t, { ensureBackendImpl: ({ onCompatibleRuntime }) => {
-    setImmediate(() => onCompatibleRuntime?.({ version: 'test', proxyProtocol: 0, proxyReady: false }));
+    setImmediate(() => onCompatibleRuntime?.({ version: 'test', ...readyRuntime, proxyProtocol: 0, proxyReady: false }));
     return gate.promise;
   } });
   const enabling = f.session().ensureEnabled();
@@ -258,7 +264,7 @@ test('an incompatible-protocol old backend does not release enable() before the 
   await new Promise(r => setTimeout(r, 100));
   assert.equal(f.pushed.length, 0);
   assert.equal(f.updates.length, 0);
-  gate.resolve({ version: 'test' });
+  gate.resolve({ version: 'test', ...readyRuntime });
   await enabling;
   await until(() => f.pushed.length >= 1, 'first sync after the real backend arrived');
   assert.ok(f.updates.length > 0, 'env writes only after the capable backend is up');
@@ -333,7 +339,7 @@ for (const variant of ['failure', 'success']) {
     const backendGate = deferred();
     const f = fixture(t, {
       ensureBackendImpl: ({ onCompatibleRuntime }) => {
-        setImmediate(() => onCompatibleRuntime?.({ version: 't', proxyProtocol: 1, proxyReady: true }));
+        setImmediate(() => onCompatibleRuntime?.({ version: 't', ...readyRuntime }));
         return backendGate.promise;
       },
       pushImpl: () => { const g = deferred(); gates.push(g); return g.promise; },
@@ -342,7 +348,7 @@ for (const variant of ['failure', 'success']) {
     await until(() => gates.length === 1, 'initial push in flight');
     // The replacement backend lands mid-push: its forced sync supersedes the
     // first POST, so gate 2 only starts after gate 1 settles.
-    backendGate.resolve({ version: 't' });
+    backendGate.resolve({ version: 't', ...readyRuntime });
     await new Promise(r => setTimeout(r, 30));
     gates[0].resolve(variant === 'failure' ? { ok: false, reason: 'aborted' } : { ok: true, ready: true });
     await until(() => gates.length === 2, 'the forced second push runs');
@@ -358,7 +364,7 @@ test('a late ensureBackend result after disable cannot flip backendStatus', asyn
   const f = fixture(t, { ensureBackendImpl: () => gate.promise });
   const enabling = f.session().ensureEnabled();
   await f.session().disable();
-  gate.resolve({ version: 't' }); // the late success belongs to the dead generation
+  gate.resolve({ version: 't', ...readyRuntime }); // the late success belongs to the dead generation
   await enabling;
   await new Promise(r => setTimeout(r, 50));
   assert.notEqual(f.session().backendStatus(), 'running');
@@ -368,7 +374,7 @@ test('a superseded upgrade callback cannot overwrite a newer running generation'
   const first = deferred();
   const f = fixture(t, { ensureBackendImpl: ({ onCompatibleRuntime }) => {
     if (first.resolved) return first.promise;
-    setImmediate(() => onCompatibleRuntime?.({ version: 't', proxyProtocol: 1, proxyReady: true }));
+    setImmediate(() => onCompatibleRuntime?.({ version: 't', ...readyRuntime }));
     return first.promise;
   } });
   await f.session().ensureEnabled();
@@ -377,7 +383,7 @@ test('a superseded upgrade callback cannot overwrite a newer running generation'
   await reenable;
   // The stale upgrade finally resolves; its callback guards on the old
   // generation and must not touch status.
-  first.resolve({ version: 't' });
+  first.resolve({ version: 't', ...readyRuntime });
   await new Promise(r => setTimeout(r, 50));
   assert.equal(f.session().backendStatus(), 'running');
 });

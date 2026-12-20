@@ -163,6 +163,7 @@ test('an in-flight request keeps its compiled policy; new requests get the new s
   const backend = await module.exports.startBackend({
     root, port: 0, log: () => {},
     initialProxy: { httpProxy: 'http://127.0.0.1:9001', httpsProxy: 'http://127.0.0.1:9001', noProxy: [] },
+    initialUpstream: null,
   });
   t.after(async () => { for (const res of held) if (!res.writableEnded) res.end('late'); await backend.close(); fs.rmSync(root, { recursive: true, force: true }); });
   const base = 'http://127.0.0.1:' + backend.port;

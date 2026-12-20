@@ -5,8 +5,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { readDoc, updateConfig, applyKeyDelta, archiveCorrupt, recoverFromBackup } = require('../src/config/store.cjs');
+const { readDoc, updateConfig, applyKeyDelta, loadOrRecoverConfig } = require('../src/config/store.cjs');
 const { createManager } = require('../src/panel/manager.cjs');
+const { defaultConfig } = require('../src/config/config.cjs');
 const { readConfig } = require('../src/config/config.cjs');
 
 function dir(t) {
@@ -80,46 +81,49 @@ test('the first write creates no bak; the second stores the previous bytes', t =
   assert.notEqual(JSON.parse(fs.readFileSync(file + '.bak', 'utf8')).flag, 1);
 });
 
-test('valid JSON that is not an object is corrupt and resettable via fromEmpty', t => {
+test('valid JSON that is not an object is corrupt and recoverable from defaults', t => {
   const d = dir(t), file = path.join(d, 'config.json');
   for (const content of ['null', '[]']) {
     fs.writeFileSync(file, content);
     assert.throws(() => readDoc(file), error => error.code === 'config_corrupt');
+    const result = loadOrRecoverConfig(file, defaultConfig);
+    assert.equal(result.kind, 'reset');
+    assert.equal(result.revision, 1);
+    assert.equal(result.doc.enabled, true);
+    assert.equal(fs.existsSync(file + '.bak'), false, 'corrupt bytes are not preserved over a good bak');
   }
-  fs.writeFileSync(file, 'not-json');
-  const { doc } = updateConfig(file, d2 => Object.assign(d2, { enabled: true }), { fromEmpty: true });
-  assert.equal(doc.enabled, true);
-  assert.equal(fs.existsSync(file + '.bak'), false, 'corrupt bytes are not preserved over a good bak');
 });
 
-test('reset path archives evidence and restarts revision at 1 when bak is also corrupt', t => {
+test('reset path archives the exact corrupt bytes and restarts revision at 1 when bak is also corrupt', t => {
   const d = dir(t), file = path.join(d, 'config.json');
-  fs.writeFileSync(file, 'not-json');
+  const corrupt = 'not-json';
+  fs.writeFileSync(file, corrupt);
   fs.writeFileSync(file + '.bak', 'also-corrupt');
-  assert.equal(recoverFromBackup(file), null);
-  archiveCorrupt(file);
-  const { revision, doc } = updateConfig(file, d2 => Object.assign(d2, { enabled: true }), { fromEmpty: true });
-  assert.equal(revision, 1);
-  assert.equal(doc.enabled, true);
-  assert.ok(fs.readdirSync(d).some(name => name.startsWith('config.json.corrupt-')));
+  const result = loadOrRecoverConfig(file, defaultConfig);
+  assert.equal(result.kind, 'reset');
+  assert.equal(result.revision, 1);
+  assert.equal(result.doc.enabled, true);
+  const archives = fs.readdirSync(d).filter(name => name.startsWith('config.json.corrupt-'));
+  assert.equal(archives.length, 1);
+  assert.equal(fs.readFileSync(path.join(d, archives[0]), 'utf8'), corrupt);
+  assert.equal(fs.readFileSync(file + '.bak', 'utf8'), 'also-corrupt', 'the existing backup is not overwritten by corrupt bytes');
 });
 
-test('recovery mutator drops the backup’s own configRevision', t => {
-  const file = path.join(dir(t), 'config.json');
-  fs.writeFileSync(file, 'not-json');
-  fs.writeFileSync(file + '.bak', JSON.stringify({ enabled: true, flag: 'kept', configRevision: 9 }));
-  const recovered = recoverFromBackup(file);
-  assert.ok(recovered);
-  const { configRevision: _ignored, ...rest } = recovered.doc;
-  const { doc, revision } = updateConfig(file, d2 => Object.assign(d2, rest), { fromEmpty: true });
-  assert.equal(doc.flag, 'kept');
-  assert.equal(doc.configRevision, 1);
-  assert.equal(revision, 1);
-});
-
-test('archiveCorrupt does not throw for a missing file', t => {
-  const file = path.join(dir(t), 'config.json');
-  assert.doesNotThrow(() => archiveCorrupt(file));
+test('backup recovery drops the backup’s own configRevision and archives the exact corrupt bytes', t => {
+  const d = dir(t), file = path.join(d, 'config.json');
+  const corrupt = 'not-json';
+  fs.writeFileSync(file, corrupt);
+  const backup = JSON.stringify({ enabled: true, flag: 'kept', configRevision: 9 });
+  fs.writeFileSync(file + '.bak', backup);
+  const result = loadOrRecoverConfig(file, defaultConfig);
+  assert.equal(result.kind, 'backup');
+  assert.equal(result.doc.flag, 'kept');
+  assert.equal(result.doc.configRevision, 1);
+  assert.equal(result.revision, 1);
+  const archives = fs.readdirSync(d).filter(name => name.startsWith('config.json.corrupt-'));
+  assert.equal(archives.length, 1);
+  assert.equal(fs.readFileSync(path.join(d, archives[0]), 'utf8'), corrupt);
+  assert.equal(fs.readFileSync(file + '.bak', 'utf8'), backup, 'the backup remains evidence, unchanged');
 });
 
 test('a fresh lock from a live pid times out with config_busy', t => {
@@ -142,23 +146,49 @@ test('a mutator returning false writes nothing and does not advance the revision
   assert.equal(readConfig(file).configRevision, 3);
 });
 
-test('recoverFromBackup restores a valid bak and preserves the corrupt file', t => {
-  const d = dir(t), file = path.join(d, 'config.json');
-  fs.writeFileSync(file, 'not-json{{{');
-  fs.writeFileSync(file + '.bak', JSON.stringify({ enabled: true, marker: 'saved' }));
-  const recovered = recoverFromBackup(file);
-  assert.equal(recovered.doc.marker, 'saved');
-  assert.equal(fs.existsSync(file), false, 'the corrupt original was renamed aside');
-  assert.ok(fs.readdirSync(d).some(name => name.startsWith('config.json.corrupt-')));
+test('a created config and an existing valid config use the locked loader without recovery', t => {
+  const file = path.join(dir(t), 'config.json');
+  const created = loadOrRecoverConfig(file, defaultConfig);
+  assert.equal(created.kind, 'created');
+  assert.equal(created.revision, 1);
+  assert.equal(created.doc.configRevision, 1);
+  const existing = loadOrRecoverConfig(file, defaultConfig);
+  assert.equal(existing.kind, 'existing');
+  assert.equal(existing.revision, 1);
+  assert.equal(existing.doc.enabled, true);
 });
 
-test('recoverFromBackup without a bak returns null without throwing', t => {
-  const file = path.join(dir(t), 'config.json');
+test('a stale observer sees a completed recovery and later save as an existing config', t => {
+  const d = dir(t), file = path.join(d, 'config.json');
   fs.writeFileSync(file, 'not-json');
-  assert.equal(recoverFromBackup(file), null);
-  fs.writeFileSync(file + '.bak', 'also-corrupt');
-  assert.equal(recoverFromBackup(file), null);
+  fs.writeFileSync(file + '.bak', JSON.stringify({ enabled: true }));
+  const recovered = loadOrRecoverConfig(file, defaultConfig);
+  assert.equal(recovered.kind, 'backup');
+  updateConfig(file, doc => (doc.fresh = 'committed', true));
+  const result = loadOrRecoverConfig(file, defaultConfig);
+  assert.equal(result.kind, 'existing');
+  assert.equal(result.doc.fresh, 'committed');
+  const archives = fs.readdirSync(d).filter(name => name.startsWith('config.json.corrupt-'));
+  assert.equal(archives.length, 1);
 });
+
+for (const target of ['main', 'backup']) {
+  test(`a failed ${target} rename keeps the original valid config, temps and lock clean`, t => {
+    const d = dir(t), file = path.join(d, 'config.json');
+    const originalText = JSON.stringify({ enabled: true, configRevision: 2 });
+    fs.writeFileSync(file, originalText);
+    const originalRename = fs.renameSync;
+    t.mock.method(fs, 'renameSync', (source, destination) => {
+      if ((target === 'main' && destination === file) || (target === 'backup' && destination === file + '.bak'))
+        throw new Error('injected rename failure');
+      return originalRename(source, destination);
+    });
+    assert.throws(() => updateConfig(file, doc => (doc.flag = true, true)), error => error.code === 'config_write_failed');
+    assert.equal(fs.readFileSync(file, 'utf8'), originalText);
+    assert.equal(fs.existsSync(file + '.lock'), false);
+    assert.deepEqual(fs.readdirSync(d).filter(name => !['config.json', 'config.json.bak'].includes(name)), []);
+  });
+}
 
 test('applyKeyDelta merges only the keys this operation touched', () => {
   const doc = { a: 'external-new', b: 1, c: 9, configRevision: 7 };

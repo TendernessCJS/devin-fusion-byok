@@ -1,10 +1,11 @@
 'use strict';
 const { PORT } = require('./port.cjs');
-// The upstream every non-intercepted RPC forwards to. The default mirrors the
-// native `codeium.apiServerUrl` default; a configured value is pushed by the
-// host over POST /_runtime/upstream. Memory only — never persisted, and the
-// host pushes again after every backend restart.
+// The upstream every non-intercepted RPC forwards to. A backend starts cold
+// (no origin) in production; the host deliberately commits either a custom
+// confirmed origin or null for the default SaaS over POST /_runtime/upstream.
+// Memory only — never persisted, and the host pushes again after every restart.
 const DEFAULT_UPSTREAM = 'https://server.codeium.com';
+const UPSTREAM_PROTOCOL = 2;
 // Normalizes a configured apiServerUrl, or returns null for "reset to
 // default". Throws TypeError('invalid_origin') on anything else. Loopback is
 // the only http: exception, and the backend's own address is rejected so a
@@ -21,4 +22,4 @@ function resolveUpstreamOrigin(value) {
   if (url.host === '127.0.0.1:' + PORT || url.host === 'localhost:' + PORT) throw new TypeError('invalid_origin');
   return url.origin + url.pathname.replace(/\/+$/, '');
 }
-module.exports = { DEFAULT_UPSTREAM, resolveUpstreamOrigin };
+module.exports = { DEFAULT_UPSTREAM, UPSTREAM_PROTOCOL, resolveUpstreamOrigin };

@@ -74,7 +74,7 @@ async function fixture(t) {
       return realRequire(name);
     },
   }, { filename });
-  const backend = await module.exports.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root, port: 0, log: (...event) => logs.push(event) });
+  const backend = await module.exports.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root, port: 0, log: (...event) => logs.push(event) });
   const base = 'http://127.0.0.1:' + backend.port;
   t.after(async () => {
     for (const res of held.values()) res.end();
@@ -167,7 +167,7 @@ test('public-origin control calls cannot stop the daemon even with a valid token
 test('a second startup on the same port cannot overwrite the running runtime control file', async t => {
   const f = await fixture(t);
   const previous = fs.readFileSync(controlFile(f.root), 'utf8');
-  await assert.rejects(actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root: f.root, port: f.backend.port }), { code: 'EADDRINUSE' });
+  await assert.rejects(actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root: f.root, port: f.backend.port }), { code: 'EADDRINUSE' });
   assert.equal(fs.readFileSync(controlFile(f.root), 'utf8'), previous);
 });
 
@@ -276,7 +276,7 @@ test('an own plain model is listed, allowed and callable standalone against a th
     apiFormat: 'openai', apiKey: 'fixture-provider-key', models: [{ id: 'standalone-model', label: 'Standalone' }, { id: 'peer-model', label: 'Peer' }] }],
     sidekicks: [{ providerId: 'third', model: 'standalone-model' }] };
   fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify(config));
-  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root, port: 0 });
+  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root, port: 0 });
   t.after(() => backend.close());
   const catalog = buildCatalog(config);
   const own = Object.keys(catalog.routes)[0];
@@ -483,7 +483,7 @@ test('backend close waits for the monitor write queue to drain', async t => {
       return realRequire(name);
     },
   }, { filename });
-  const backend = await module.exports.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root, port: 0, log: () => {} });
+  const backend = await module.exports.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root, port: 0, log: () => {} });
   t.after(async () => { releaseClose?.(); await backend.close(); fs.rmSync(root, { recursive: true, force: true }); });
   let resolved = false;
   const closing = backend.close().then(() => { resolved = true; });
@@ -517,7 +517,7 @@ test('close drains in-flight RPCs, keeps health during the monitor flush, then r
       return realRequire(name);
     },
   }, { filename });
-  const backend = await module.exports.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root, port: 0, log: () => {} });
+  const backend = await module.exports.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root, port: 0, log: () => {} });
   const base = 'http://127.0.0.1:' + backend.port;
   const health = () => fetch(base + '/health').then(r => r.json());
   t.after(async () => {
@@ -588,7 +588,7 @@ test('close waits for both the client response and the serveChat handler so late
       return realRequire(name);
     },
   }, { filename });
-  const backend = await module.exports.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root, port: 0, log: () => {} });
+  const backend = await module.exports.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root, port: 0, log: () => {} });
   const base = 'http://127.0.0.1:' + backend.port;
   t.after(async () => { releaseHandler?.(); await Promise.race([backend.close(), new Promise(r => setTimeout(r, 1000))]); fs.rmSync(root, { recursive: true, force: true }); });
   const abort = new AbortController();
@@ -744,7 +744,7 @@ async function stuckFixture(t, drainTimeoutMs = 60) {
       return realRequire(name);
     },
   }, { filename });
-  const backend = await module.exports.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root, port: 0, log: (...event) => logs.push(event), drainTimeoutMs });
+  const backend = await module.exports.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root, port: 0, log: (...event) => logs.push(event), drainTimeoutMs });
   t.after(async () => {
     for (const res of held) res.destroy?.();
     fs.rmSync(root, { recursive: true, force: true });
@@ -791,7 +791,7 @@ async function lingeringFixture(t, { drainTimeoutMs = 5000, socketCloseTimeoutMs
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devin-backend-linger-'));
   fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ providers: [] }));
   const logs = [];
-  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root, port: 0, log: (event, data) => logs.push([event, data]),
+  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root, port: 0, log: (event, data) => logs.push([event, data]),
     drainTimeoutMs, socketCloseTimeoutMs });
   // A half-written request line is neither idle nor a counted request: the
   // idle sweep skips it and the drain never sees it, exactly like the sockets
@@ -845,7 +845,7 @@ test('a stuck monitor flush cannot block shutdown either', async t => {
       return realRequire(name);
     },
   }, { filename });
-  const backend = await module.exports.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root, port: 0, log: (...event) => logs.push(event), drainTimeoutMs: 60 });
+  const backend = await module.exports.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root, port: 0, log: (...event) => logs.push(event), drainTimeoutMs: 60 });
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const outcome = await Promise.race([
     backend.close().then(() => 'closed'),
@@ -958,7 +958,7 @@ test('close is bounded: an abandoned in-flight request hits drain-timeout and st
   }, { filename });
   // Both budgets pinned: this test is about the drain stage being bounded, not
   // about how long closing the listening socket may take.
-  const backend = await module.exports.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root, port: 0, drainTimeoutMs: 20, socketCloseTimeoutMs: 20, log: (...event) => logs.push(event) });
+  const backend = await module.exports.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root, port: 0, drainTimeoutMs: 20, socketCloseTimeoutMs: 20, log: (...event) => logs.push(event) });
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const base = 'http://127.0.0.1:' + backend.port;
   const rpc = '/exa.seat_management_pb.SeatManagementService/GetCliTeamSettings';
@@ -1019,13 +1019,64 @@ test('resolveUpstreamOrigin normalizes valid origins and rejects every unsafe sh
   }
 });
 
+test('a production-cold backend never forwards before an explicit upstream commit', async t => {
+  const filename = path.resolve(__dirname, '../src/runtime/backend.cjs');
+  const realRequire = createRequire(filename);
+  const forwarded = [];
+  const module = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
+    module, exports: module.exports, __dirname: path.dirname(filename),
+    process, Buffer, URL, AbortController, setTimeout, clearTimeout,
+    require(name) {
+      if (name === './forward.cjs') return { collect, async forward(req, res, target) {
+        forwarded.push(target.href);
+        res.writeHead(200, { 'content-type': 'text/plain' }); res.end('official');
+      } };
+      return realRequire(name);
+    },
+  }, { filename });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devin-backend-cold-upstream-'));
+  fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ providers: [] }));
+  const backend = await module.exports.startBackend({ root, port: 0,
+    initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] } });
+  t.after(async () => { await backend.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const base = 'http://127.0.0.1:' + backend.port;
+  const health = async () => (await fetch(base + '/health')).json();
+  assert.equal((await health()).upstreamReady, false);
+  const rpc = API + 'GetUserStatus';
+  const cold = await fetch(base + rpc, { method: 'POST', body: 'native' });
+  assert.equal(cold.status, 503);
+  assert.deepEqual(await cold.json(), { error: 'upstream_unavailable' });
+  assert.equal(forwarded.length, 0, 'a cold backend performs zero upstream invocations');
+
+  const control = JSON.parse(fs.readFileSync(controlFile(root), 'utf8'));
+  const postUpstream = body => fetch(base + '/_runtime/upstream', { method: 'POST',
+    headers: { authorization: 'Bearer ' + control.token, 'content-type': 'application/json' }, body });
+  assert.equal((await postUpstream('{}')).status, 400);
+  assert.equal((await health()).upstreamReady, false, 'a payload without its own origin field leaves the backend cold');
+  await fetch(base + rpc, { method: 'POST', body: 'native' });
+  assert.equal(forwarded.length, 0);
+
+  assert.equal((await postUpstream(JSON.stringify({ origin: 'http://127.0.0.1:54321' }))).status, 200);
+  assert.equal((await health()).upstreamReady, true);
+  await fetch(base + rpc, { method: 'POST', body: 'native' });
+  assert.equal(forwarded.at(-1), 'http://127.0.0.1:54321' + rpc);
+  assert.equal((await postUpstream(JSON.stringify({ origin: null }))).status, 200);
+  await fetch(base + rpc, { method: 'POST', body: 'native' });
+  assert.equal(forwarded.at(-1), 'https://server.codeium.com' + rpc, 'explicit null is the deliberate SaaS transition');
+});
+
 test('upstream control authenticates, validates, caps the body and reports custom state', async t => {
   const f = await fixture(t);
-  assert.equal((await f.health()).upstreamProtocol, 1);
+  assert.equal((await f.health()).upstreamProtocol, 2);
+  assert.equal((await f.health()).upstreamReady, true);
   const endpoint = f.base + '/_runtime/upstream';
   const post = body => fetch(endpoint, { method: 'POST',
     headers: { authorization: 'Bearer ' + f.control().token, 'content-type': 'application/json' }, body });
   assert.equal((await fetch(endpoint, { method: 'POST', body: '{}' })).status, 403);
+  const missing = await post('{}');
+  assert.equal(missing.status, 400);
+  assert.equal((await missing.json()).error, 'invalid_payload');
   const invalid = await post(JSON.stringify({ origin: 'http://example.com' }));
   assert.equal(invalid.status, 400);
   assert.equal((await invalid.json()).error, 'invalid_origin');
@@ -1057,7 +1108,7 @@ test('a pushed upstream origin receives forwarded RPCs and never the control tok
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devin-backend-upstream-'));
   fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ providers: [] }));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root, port: 0 });
+  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root, port: 0 });
   t.after(() => backend.close());
   const base = 'http://127.0.0.1:' + backend.port;
   const { pushUpstream } = require('../src/runtime/host/upstream.cjs');
@@ -1087,7 +1138,7 @@ test('a path-prefixed upstream origin still receives the augmented catalog', asy
   }));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const logs = [];
-  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root, port: 0, log: (event, data) => logs.push([event, data]) });
+  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root, port: 0, log: (event, data) => logs.push([event, data]) });
   t.after(() => backend.close());
   const base = 'http://127.0.0.1:' + backend.port;
   const { pushUpstream } = require('../src/runtime/host/upstream.cjs');
@@ -1115,7 +1166,7 @@ test('pushUpstream refuses a foreign runtime without sending anything', async t 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devin-backend-upstream-id-'));
   fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ providers: [] }));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root, port: 0 });
+  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root, port: 0 });
   t.after(() => backend.close());
   const { pushUpstream } = require('../src/runtime/host/upstream.cjs');
   let calls = 0, posts = 0;
@@ -1145,8 +1196,8 @@ test('a pushed upstream origin is scoped to its own backend instance', async t =
   }, { filename });
   const roots = ['a', 'b'].map(tag => fs.mkdtempSync(path.join(os.tmpdir(), 'devin-backend-scope-' + tag + '-')));
   for (const root of roots) fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ providers: [] }));
-  const a = await module.exports.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root: roots[0], port: 0 });
-  const b = await module.exports.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root: roots[1], port: 0 });
+  const a = await module.exports.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root: roots[0], port: 0 });
+  const b = await module.exports.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root: roots[1], port: 0 });
   t.after(async () => {
     await Promise.all([a.close(), b.close()]);
     for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
@@ -1165,30 +1216,30 @@ test('pushUpstream records an origin-free receipt for success and failure', asyn
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devin-backend-receipt-'));
   fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ providers: [] }));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root, port: 0 });
+  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root, port: 0 });
   t.after(() => backend.close());
   const { pushUpstream } = require('../src/runtime/host/upstream.cjs');
   const receiptFile = path.join(root, 'upstream-push.json');
   const receipt = () => JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
 
   const origin = 'http://127.0.0.1:54321';
-  const pushed = await pushUpstream({ root, origin, port: backend.port, source: 'ls-arg' });
+  const pushed = await pushUpstream({ root, origin, port: backend.port, source: 'auth-status' });
   assert.equal(pushed.ok, true);
   const success = receipt();
   assert.match(success.at, /^\d{4}-\d{2}-\d{2}T/, 'receipt timestamp is ISO');
   assert.deepEqual(Object.keys(success).sort(), ['at', 'custom', 'ok', 'source']);
   assert.equal(success.ok, true);
   assert.equal(success.custom, true);
-  assert.equal(success.source, 'ls-arg');
+  assert.equal(success.source, 'auth-status');
   assert.ok(!fs.readFileSync(receiptFile, 'utf8').includes(origin), 'the receipt never carries the pushed origin');
 
   const wrongRoot = root + '-wrong';
   fs.mkdirSync(wrongRoot, { recursive: true });
-  const wrong = await pushUpstream({ root: wrongRoot, origin, port: backend.port, source: 'default' });
+  const wrong = await pushUpstream({ root: wrongRoot, origin, port: backend.port, source: 'auth-status' });
   assert.equal(wrong.ok, false);
   const failure = JSON.parse(fs.readFileSync(path.join(wrongRoot, 'upstream-push.json'), 'utf8'));
   assert.match(failure.at, /^\d{4}-\d{2}-\d{2}T/);
-  assert.equal(failure.source, 'default');
+  assert.equal(failure.source, 'auth-status');
   assert.equal('retriable' in failure, false, 'internal control flow never reaches the receipt');
   assert.deepEqual({ ok: failure.ok, reason: failure.reason }, { ok: false, reason: 'identity' });
   fs.rmSync(wrongRoot, { recursive: true, force: true });
@@ -1198,7 +1249,7 @@ test('connection failures are retried and the push still lands', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devin-backend-push-retry-'));
   fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ providers: [] }));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root, port: 0 });
+  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root, port: 0 });
   t.after(() => backend.close());
   const { pushUpstream } = require('../src/runtime/host/upstream.cjs');
   let calls = 0;
@@ -1222,7 +1273,7 @@ test('a non-connection failure is not retried and is recorded with its code-free
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devin-backend-push-fail-'));
   fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ providers: [] }));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root, port: 0 });
+  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root, port: 0 });
   t.after(() => backend.close());
   const { pushUpstream } = require('../src/runtime/host/upstream.cjs');
   let calls = 0;
@@ -1240,7 +1291,7 @@ test('exhausted connection retries record the transport code', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devin-backend-push-exhaust-'));
   fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ providers: [] }));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root, port: 0 });
+  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root, port: 0 });
   t.after(() => backend.close());
   const { pushUpstream } = require('../src/runtime/host/upstream.cjs');
   let calls = 0;
@@ -1300,7 +1351,7 @@ test('a stale-instance health answer during handover is retried until identities
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devin-backend-push-stale-'));
   fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ providers: [] }));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root, port: 0 });
+  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root, port: 0 });
   t.after(() => backend.close());
   const { pushUpstream } = require('../src/runtime/host/upstream.cjs');
   const realHealth = await (await fetch('http://127.0.0.1:' + backend.port + '/health')).json();
@@ -1346,7 +1397,7 @@ test('a retriable identity failure lands in the receipt with its detail enum', a
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devin-backend-push-detail-'));
   fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ providers: [] }));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root, port: 0 });
+  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root, port: 0 });
   t.after(() => backend.close());
   const { pushUpstream } = require('../src/runtime/host/upstream.cjs');
   const realHealth = await (await fetch('http://127.0.0.1:' + backend.port + '/health')).json();
@@ -1370,7 +1421,7 @@ test('pushUpstream rejects when health and control both omit sourceId', async t 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devin-backend-push-no-source-'));
   fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ providers: [] }));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root, port: 0 });
+  const backend = await actualBackend.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root, port: 0 });
   t.after(() => backend.close());
   const { pushUpstream } = require('../src/runtime/host/upstream.cjs');
   const control = JSON.parse(fs.readFileSync(controlFile(root), 'utf8'));

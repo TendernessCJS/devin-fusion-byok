@@ -2,13 +2,14 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { rootIdentity, controlFile } = require('../contract.cjs');
+const { UPSTREAM_PROTOCOL } = require('../upstream-origin.cjs');
 const { PORT } = require('../port.cjs');
 const { isConnectionFailure } = require('./retry.cjs');
 const { httpFetch } = require('./control-transport.cjs');
-// Pushes the native `codeium.apiServerUrl` value to the backend so forwarded
-// RPCs follow the account's real upstream instead of the public SaaS default.
-// Only the URL ever crosses this channel — credentials never do. Best-effort:
-// a failure just means the backend keeps its default target.
+// Pushes the confirmed native upstream origin to the backend so forwarded RPCs
+// follow the account's real upstream. Only the URL ever crosses this channel —
+// credentials never do. A failure leaves the backend in its previous state; a
+// cold backend therefore remains unable to forward rather than assuming SaaS.
 // Connection-layer failures must reach the retry loop, so they are rethrown
 // here instead of being flattened into 'unavailable'. The activation push lands
 // exactly in the window where a freshly installed backend replaces the running
@@ -32,8 +33,8 @@ async function attempt({ root, origin, port = PORT, signal, request = httpFetch 
   // few hundred ms a same-port handover takes, so that class is retriable.
   if (health.service !== expected.service || !health.instanceId) return { ok: false, reason: 'identity', detail: 'service' };
   if (health.rootId !== expected.rootId) return { ok: false, reason: 'identity', detail: 'root' };
-  // An older backend has no upstream endpoint; skipping is the correct outcome.
-  if (health.upstreamProtocol !== 1) return { ok: false, reason: 'unsupported' };
+  // An older backend cannot prove the explicit-origin gate, so it is unsupported.
+  if (health.upstreamProtocol !== UPSTREAM_PROTOCOL) return { ok: false, reason: 'unsupported' };
   let control;
   try { control = JSON.parse(fs.readFileSync(controlFile(root), 'utf8')); } catch { return { ok: false, reason: 'identity', detail: 'control', retriable: true }; }
   if (control.rootId !== health.rootId) return { ok: false, reason: 'identity', detail: 'root' };
@@ -89,7 +90,7 @@ async function pushUpstream(options) {
   // the receipt, so strip it explicitly rather than relying on the shape.
   if (result) {
     delete result.retriable;
-    // `source` is a caller-supplied enum (ls-arg/portal/default), safe to keep.
+    // `source` is a caller-supplied enum (currently auth-status), safe to keep.
     if (typeof options?.source === 'string') result.source = options.source;
   }
   // The host's own log line goes to the extension output channel, which is never

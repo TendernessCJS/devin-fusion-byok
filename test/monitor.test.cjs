@@ -330,12 +330,21 @@ test('a failed compaction cleans its temp file and keeps the original log', asyn
     monitor.record({ id: 'triggers-compact', startedAt: '2026-01-02T00:00:00Z', status: 'success', model: 'm', providerId: 'p' });
     await monitor.flush();
   } finally { fs.promises.rename = originalRename; }
-  assert.equal(fs.readFileSync(file, 'utf8'), before, 'the original log is untouched when rename fails');
+  const grown = fs.readFileSync(file, 'utf8');
+  assert.ok(grown.startsWith(before), 'the original bytes stay as a prefix when rename fails');
+  const appended = grown.slice(before.length).trim().split('\n').filter(Boolean);
+  assert.equal(appended.length, 1, 'exactly one triggering record is appended after the failed compaction');
+  assert.equal(JSON.parse(appended[0]).id, 'triggers-compact');
   assert.deepEqual(fs.readdirSync(root).filter(name => name.endsWith('.tmp')), [], 'the temp file is cleaned up');
   const snapshot = await monitor.snapshot();
   assert.equal(snapshot.storageError, true);
   assert.equal(snapshot.status, 'degraded');
   await monitor.close();
+  const reopened = createMonitor({ root, databasePath: path.join(root, 'none.db') });
+  try {
+    const reloaded = await reopened.snapshot();
+    assert.equal(reloaded.records.some(record => record.id === 'triggers-compact'), true, 'the fallback record survives a reopen');
+  } finally { await reopened.close(); }
 });
 
 test('a failed load preserves the existing log and blocks all later persistence', async t => {

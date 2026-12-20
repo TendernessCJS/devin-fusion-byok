@@ -69,7 +69,7 @@ test('sibling sessions use independent ready sentinels and disposal stays scoped
       '../runtime/host/auth-status.cjs': { installAuthStatusInjection: () => { authInstalls += 1; return { dispose() {} }; } },
       '../runtime/host/upstream.cjs': { pushUpstream: async () => { pushes += 1; return { ok: true }; } },
       '../runtime/host/proxy.cjs': { pushProxy: async () => ({ ok: true, ready: true }) },
-      './effective-origin.cjs': { resolveEffectiveOriginWhenAvailable: async () => ({ origin: null, source: 'default' }) },
+      './effective-origin.cjs': { resolveEffectiveOriginWhenAvailable: async () => ({ origin: null, source: 'auth-status' }) },
       './native-contract.cjs': { checkNativeContract: async () => ({ ok: true }) },
     },
   });

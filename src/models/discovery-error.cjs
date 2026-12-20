@@ -18,4 +18,7 @@ class ModelDiscoveryError extends Error {
     this.status = status;
   }
 }
-module.exports = { ModelDiscoveryError, discoveryNotice };
+function discoveryFailure(code) {
+  return Object.assign(new Error(code), { code });
+}
+module.exports = { ModelDiscoveryError, discoveryNotice, discoveryFailure };

@@ -77,11 +77,15 @@ function fixture(t, initial = {}) {
   };
   const identity = { service: 'devin-fusion-byok', version: '0.2.0', sourceId: 'expected', rootId: 'root' };
   const spawns = [];
-  let fetchImpl = async () => new Response(JSON.stringify({ ...identity, draining: false }));
+  let fetchImpl = async () => new Response(JSON.stringify({ ...identity, draining: false, proxyProtocol: 1, proxyReady: true, upstreamProtocol: 2, upstreamReady: true }));
   let nativeRead = async () => ({ status: 'empty', models: [] });
   const pushes = [];
   let pushResult = { pushed: 0, reason: 'empty' };
   let matrixUids = new Set(), extraCatalogModels = [];
+  const upstreamPushes = [];
+  let upstreamResolution = { origin: null, source: 'auth-status' };
+  let upstreamResolveImpl = async () => upstreamResolution;
+  let upstreamPushImpl = async options => { upstreamPushes.push(options); recoveryOrder.push('upstream'); return upstreamPushResult; };
   const overrides = {
     vscode,
     'node:fs': { ...fs, watchFile: (_file, _options, callback) => watchers.push(callback), unwatchFile: () => {} },
@@ -110,6 +114,12 @@ function fixture(t, initial = {}) {
     './runtime/host/native-models.cjs': { readNativeModels: options => nativeRead(options),
       isUpstreamUid: realRequire('./runtime/host/native-models.cjs').isUpstreamUid,
       pushNativeModels: options => { pushes.push(options); return Promise.resolve(pushResult); } },
+    './activation/effective-origin.cjs': {
+      resolveEffectiveOrigin: options => upstreamResolveImpl(options),
+      resolveEffectiveOriginWhenAvailable: options => upstreamResolveImpl(options) },
+    './runtime/host/upstream.cjs': {
+      pushUpstream: options => upstreamPushImpl(options),
+      httpFetch: async () => { throw new Error('unused in fixture'); } },
     // Lifecycle fixtures own no control channel — the proxy handshake stub only
     // says the backend accepted a policy so the activation gate proceeds.
     './runtime/host/proxy.cjs': { pushProxy: async () => { recoveryOrder.push('proxy'); return proxyPushResult; } },
@@ -153,18 +163,8 @@ function fixture(t, initial = {}) {
       .createManagedSettingsGate({ timeoutMs: initial.managedSettingsTimeoutMs }),
   };
   if (initial.hostDisabled) overrides['./lifecycle/host-disabled.cjs'] = { isHostDisabled: () => true };
-  if (initial.watchRecovery) {
-    // Origin resolution shells out to ps in the real module — the recovery
-    // ordering contract does not depend on it, so the stub answers at once.
-    overrides['./activation/effective-origin.cjs'] = {
-      resolveEffectiveOrigin: async () => ({ origin: null, source: 'default' }),
-      resolveEffectiveOriginWhenAvailable: async () => ({ origin: 'https://fixture-origin', source: 'config' }) };
-    overrides['./runtime/host/upstream.cjs'] = {
-      pushUpstream: async () => { recoveryOrder.push('upstream'); return upstreamPushResult; },
-      httpFetch: async () => { throw new Error('unused in fixture'); } };
-  }
   const remoteCalls = { start: 0, stop: 0, ensure: 0, probe: 0 };
-  let supportStarted = false;
+  let supportStarted = false, remoteSupportOptions;
   const recoveryOrder = [];
   let proxyPushResult = { ok: true, ready: true }, upstreamPushResult = { ok: true, custom: true };
   // The default is the honest answer for an unverifiable exec channel:
@@ -180,7 +180,7 @@ function fixture(t, initial = {}) {
     // stub must provide the real one rather than silently dropping the export.
     isCloudRemote: realRequire('./activation/remote-support.cjs').isCloudRemote,
     probeRemoteSupport: () => { remoteCalls.probe++; return Promise.resolve(); },
-    createRemoteSupport: () => ({
+    createRemoteSupport: options => { remoteSupportOptions = options; return {
       start() {
         // The real start() no-ops on cloud remotes; the stub mirrors that
         // refusal so only genuinely supported windows count as started.
@@ -197,7 +197,7 @@ function fixture(t, initial = {}) {
         : initial.sshOnly ? { sshForward: true, tunnel: false }
         : initial.deadTunnel ? { sshForward: false, tunnel: false } : { sshForward: true, tunnel: true },
       ensureCurrentRemoteWindowTunnel() { remoteCalls.ensure++; return remoteEnsure(); },
-    }),
+    }; },
   };
   if (initial.remote) {
     vscode.env = { language: 'zh-cn', appRoot, remoteName: 'ssh-remote' };
@@ -276,8 +276,13 @@ function fixture(t, initial = {}) {
       }
     },
     remoteCalls: () => remoteCalls,
+    remoteSupportOptions: () => remoteSupportOptions,
     recoveryOrder: () => recoveryOrder,
     setUpstreamPushResult: value => { upstreamPushResult = value; },
+    setUpstreamPushImpl: fn => { upstreamPushImpl = fn; },
+    upstreamPushes: () => upstreamPushes,
+    setUpstreamResolution: value => { upstreamResolution = value; upstreamResolveImpl = async () => upstreamResolution; },
+    setUpstreamResolver: fn => { upstreamResolveImpl = fn; },
     setProxyPushResult: value => { proxyPushResult = value; },
     setRemoteEnsure: fn => { remoteEnsure = fn; },
     counts: () => ({ authInstalled, authDisposed }) };
@@ -301,6 +306,34 @@ test('activation uses a ready sentinel without any legacy injection surface', as
   assert.ok(!f.logs.some(line => line.includes('ls-injection-unsupported')), 'no transitional retirement log remains');
   assert.ok(f.logs.some(line => line.includes('"activated"')));
   assert.ok(!f.notices.some(text => text.includes('操作失败')));
+});
+
+test('activation recovers a corrupt config from backup inside the fixture store', async t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.configFile, 'not-json');
+  fs.writeFileSync(f.configFile + '.bak', JSON.stringify({ enabled: true, providers: [{ id: 'cpa', name: 'CPA', models: [] }], marker: 'backup-kept' }));
+  const api = await f.activate(f.context);
+  assert.equal(api.status().state, 'ready');
+  const recovered = JSON.parse(fs.readFileSync(f.configFile, 'utf8'));
+  assert.equal(recovered.marker, 'backup-kept');
+  assert.equal(recovered.configRevision, 1);
+  assert.ok(f.logs.some(line => line.includes('"config-recovered-from-backup"') && line.includes('"revision":1')));
+  assert.ok(f.notices.includes('Fusion BYOK：配置文件已损坏，已从备份恢复。'));
+  assert.equal(fs.readdirSync(f.root).filter(name => name.startsWith('config.json.corrupt-')).length, 1);
+});
+
+test('activation resets an unrecoverable corrupt config inside the fixture store', async t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.configFile, 'not-json');
+  fs.writeFileSync(f.configFile + '.bak', 'also-corrupt');
+  const api = await f.activate(f.context);
+  assert.equal(api.status().state, 'ready');
+  const reset = JSON.parse(fs.readFileSync(f.configFile, 'utf8'));
+  assert.equal(reset.enabled, true);
+  assert.equal(reset.configRevision, 1);
+  assert.ok(f.logs.some(line => line.includes('"config-reset-corrupt"')));
+  assert.ok(f.notices.includes('Fusion BYOK：配置文件已损坏，已重置为默认配置。'));
+  assert.equal(fs.readdirSync(f.root).filter(name => name.startsWith('config.json.corrupt-')).length, 1);
 });
 
 test('an unsupported desktop version stops before settings, commands, hooks or backend work', async t => {
@@ -590,11 +623,13 @@ test('an external http.proxy edit reaches the managed CLI environment after acti
 
 const oldRuntimeHealth = idle => ({ service: 'devin-fusion-byok', version: '0.1.0', sourceId: 'old', rootId: 'root',
   instanceId: 'old-1', managementProtocol: 1, activeRequests: idle ? 0 : 4, draining: false,
-  // A proxy-capable old instance may release activation early while still busy;
-  // a proxy-blind one must not (it would 503 every forward until the upgrade).
-  proxyProtocol: 1, proxyReady: true });
+  // A compatible old instance may release activation early only when both
+  // bootstrap capabilities are already proven; either blind spot keeps it in
+  // the drain path until the replacement lands.
+  proxyProtocol: 1, proxyReady: true, upstreamProtocol: 2, upstreamReady: true });
 const newRuntimeHealth = { service: 'devin-fusion-byok', version: '0.2.0', sourceId: 'expected', rootId: 'root',
-  instanceId: 'new-1', managementProtocol: 1, activeRequests: 0, draining: false };
+  instanceId: 'new-1', managementProtocol: 1, activeRequests: 0, draining: false,
+  proxyProtocol: 1, proxyReady: true, upstreamProtocol: 2, upstreamReady: true };
 test('a busy older runtime lets activation finish and upgrades in the background once it idles', async t => {
   const f = fixture(t);
   fs.writeFileSync(controlFile(f.root), JSON.stringify({ ...oldRuntimeHealth(true), token: 'b'.repeat(64) }), { mode: 0o600 });
@@ -1009,7 +1044,7 @@ test('watchdog recovery repushes upstream before proxy through the serialised wr
     log: () => {}, port: 39842, signal: controller.signal });
   assert.ok(health && typeof health === 'object', 'a successful recovery returns the backend health');
   assert.deepEqual(f.recoveryOrder(), ['upstream', 'proxy'],
-    'origin lands before the proxy gate so a proxy-cold backend never forwards to the default upstream');
+    'origin lands before the proxy gate so the backend never forwards before the confirmed upstream commit');
 });
 
 test('watchdog recovery forces both pushes even when nothing changed since activation', async t => {
@@ -1633,6 +1668,108 @@ test('a disable during the deferred tunnel preflight cancels without writes', as
   assert.equal(Object.hasOwn(f.globals.agentEnv['devin-cli'], 'WINDSURF_API_SERVER_URL'), false,
     'a disable mid-handshake leaves the shared settings untouched');
 });
+test('a delayed upstream confirmation writes no environment and never reaches the proxy gate until released', async t => {
+  const f = fixture(t);
+  let release;
+  f.setUpstreamResolver(() => new Promise(resolve => { release = () => resolve({ origin: null, source: 'auth-status' }); }));
+  const activation = f.activate(f.context);
+  await f.settle();
+  assert.equal(Object.hasOwn(f.globals.agentEnv['devin-cli'], 'WINDSURF_API_SERVER_URL'), false,
+    'the managed redirect is gated on upstream confirmation');
+  assert.deepEqual(f.recoveryOrder(), [], 'neither bootstrap push commits while resolution is pending');
+  release();
+  await activation;
+  await f.settle();
+  assert.equal(f.globals.agentEnv['devin-cli'].WINDSURF_API_SERVER_URL, 'http://127.0.0.1:39842');
+  assert.deepEqual(f.recoveryOrder().slice(0, 2), ['upstream', 'proxy'], 'origin is committed before the proxy gate');
+});
+
+test('a failed upstream push rejects before proxy, and a later configuration retry succeeds', async t => {
+  const f = fixture(t);
+  f.setUpstreamPushResult({ ok: false, reason: 'unavailable' });
+  await f.activate(f.context);
+  await f.settle();
+  assert.equal(Object.hasOwn(f.globals.agentEnv['devin-cli'], 'WINDSURF_API_SERVER_URL'), false);
+  assert.deepEqual(f.recoveryOrder(), ['upstream'], 'the proxy writer is never invoked after upstream failure');
+  assert.equal(f.counts().authInstalled, 0);
+
+  f.setUpstreamPushResult({ ok: true, custom: false });
+  const config = JSON.parse(fs.readFileSync(f.configFile));
+  fs.writeFileSync(f.configFile, JSON.stringify(config));
+  f.watchers[0]();
+  await f.settle(40);
+  assert.equal(f.counts().authInstalled, 1, 'the next ordinary config reconciliation retries activation');
+  assert.equal(f.globals.agentEnv['devin-cli'].WINDSURF_API_SERVER_URL, 'http://127.0.0.1:39842');
+  assert.deepEqual(f.recoveryOrder().slice(0, 3), ['upstream', 'upstream', 'proxy']);
+});
+
+test('a proxy-capable but upstream-blind old runtime stays in the drain path', async t => {
+  const f = fixture(t);
+  const blind = idle => {
+    const health = oldRuntimeHealth(idle);
+    delete health.upstreamProtocol;
+    delete health.upstreamReady;
+    return health;
+  };
+  fs.writeFileSync(controlFile(f.root), JSON.stringify({ ...blind(true), token: 'b'.repeat(64) }), { mode: 0o600 });
+  let busy = true, shutdowns = 0, gone = false, settled = false;
+  f.setFetch(async url => {
+    if (url.endsWith('/_runtime/shutdown')) { shutdowns++; return new Response('{"stopping":true}'); }
+    if (busy) return new Response(JSON.stringify(blind(false)));
+    if (shutdowns === 0) return new Response(JSON.stringify(blind(true)));
+    if (!gone) { gone = true; throw new Error('Connection refused'); }
+    return new Response(JSON.stringify(newRuntimeHealth));
+  });
+  const activation = f.activate(f.context).then(() => { settled = true; });
+  await f.settle(30);
+  assert.equal(settled, false, 'early adoption is impossible without upstream protocol readiness');
+  assert.equal(f.counts().authInstalled, 0);
+  assert.equal(shutdowns, 0, 'the busy old runtime is still draining rather than being replaced');
+  busy = false;
+  await activation;
+  await f.settle(40);
+  assert.equal(f.counts().authInstalled, 1, 'activation completes only after the replacement handshake');
+  assert.equal(shutdowns, 1);
+});
+
+test('a remote window refuses a backend without confirmed upstream before tunnel preflight or managed writes', async t => {
+  const f = fixture(t, { remote: true, workingTunnel: true });
+  f.setFetch(async () => new Response(JSON.stringify({ ...identity, draining: false,
+    proxyProtocol: 1, proxyReady: true, upstreamProtocol: 2, upstreamReady: false })));
+  await f.activate(f.context);
+  await f.settle();
+  assert.deepEqual(f.updates, [], 'upstream blindness stops before every managed write');
+  assert.equal(Object.hasOwn(f.globals.agentEnv['devin-cli'], 'WINDSURF_API_SERVER_URL'), false);
+  assert.equal(f.remoteCalls().ensure, 0, 'the remote tunnel preflight is never attempted');
+  assert.equal(f.counts().authInstalled, 0);
+});
+
+test('stdio tunnel loss invalidates readiness, a failed re-preflight writes nothing, and a later retry recovers', async t => {
+  let tunnelWorks = true;
+  const f = fixture(t, { remote: true });
+  f.setRemoteEnsure(() => tunnelWorks ? Promise.resolve() : Promise.reject(new Error('remote_exec_unavailable')));
+  const api = await f.activate(f.context);
+  await f.settle();
+  assert.equal(api.status().state, 'ready');
+  assert.equal(f.remoteCalls().ensure, 1);
+  const initialWrites = f.updates.length;
+
+  tunnelWorks = false;
+  f.remoteSupportOptions().onCurrentTunnelLost();
+  await f.settle(40);
+  assert.equal(api.status(), undefined, 'the ready sentinel disappears as soon as the live stdio tunnel is lost');
+  assert.equal(f.remoteCalls().ensure, 2, 'the loss callback reruns preflight through activation');
+  assert.equal(f.updates.length, initialWrites, 'the failed reactivation makes no additional managed writes');
+
+  tunnelWorks = true;
+  const config = JSON.parse(fs.readFileSync(f.configFile));
+  fs.writeFileSync(f.configFile, JSON.stringify(config));
+  f.watchers[0]();
+  await f.settle(50);
+  assert.equal(f.remoteCalls().ensure, 3, 'an ordinary configuration retry reruns the preflight');
+  assert.equal(api.status().state, 'ready');
+});
+
 test('activation rejects an unmarked legacy store without changing it', async t => {
   const f = fixture(t, { legacyStorage: true, config: { updateProxy: 'http://legacy-proxy:9', lastFusionSelection: 'fusion-dfbyok-selected' } });
   const before = fs.readFileSync(f.configFile, 'utf8');

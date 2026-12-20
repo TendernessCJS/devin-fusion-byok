@@ -6,12 +6,13 @@ const { ModelDiscoveryError, discoveryNotice } = require('../src/models/discover
 const { createManager } = require('../src/panel/manager.cjs');
 const { createPanelController } = require('../src/panel/controller.cjs');
 const { safeError } = require('../src/activation/errors.cjs');
+const jsonResponse = value => Response.json(value);
 
 test('discover defaults freshly seen models to 131072 output tokens and keeps saved values', async t => {
   const requests = [];
   const request = async (url, options) => {
     requests.push({ url: String(url), authorization: options.headers.Authorization });
-    return { ok: true, json: async () => ({ data: [{ id: 'brand-new' }, { id: 'kept-model' }] }) };
+    return jsonResponse({ data: [{ id: 'brand-new' }, { id: 'kept-model' }] });
   };
   const provider = { id: 'p', name: 'Provider', baseUrl: 'https://provider.invalid/v1/', apiKey: 'fixture-secret',
     models: [{ id: 'kept-model', label: 'Saved', efforts: [], contextWindow: 200000, maxOutputTokens: 32768 }] };
@@ -46,8 +47,8 @@ test('discover uses its own direct transport, never the ambient fetch or global 
 });
 
 test('discover accepts a gateway envelope wrapping the OpenAI model list', async () => {
-  const request = async () => ({ ok: true, json: async () => ({ code: 0, message: 'OK',
-    data: { object: 'list', data: [{ id: 'gpt-6.1-sol' }, { id: 'gpt-5.1' }] } }) });
+  const request = async () => jsonResponse({ code: 0, message: 'OK',
+  data: { object: 'list', data: [{ id: 'gpt-6.1-sol' }, { id: 'gpt-5.1' }] } });
   const provider = { id: 'p', name: 'Proxy', baseUrl: 'https://gateway.invalid/openai', apiKey: 'fixture-secret', models: [] };
   assert.equal(await discover(provider, { request }), 2);
   assert.deepEqual(provider.models.map(m => m.id), ['gpt-6.1-sol', 'gpt-5.1']);
@@ -158,7 +159,7 @@ test('discoveryNotice accepts only integer HTTP statuses in 100..599', () => {
 });
 
 test('discover infers reasoning support and window fields from /models metadata', async () => {
-  const request = async () => ({ ok: true, json: async () => ({ data: [
+  const request = async () => jsonResponse({ data: [
     { id: 'reasoning-params', supported_parameters: ['temperature', 'reasoning'] },
     { id: 'no-reasoning-params', supported_parameters: ['temperature'] },
     { id: 'caps-reasoning', capabilities: { reasoning: true } },
@@ -171,7 +172,7 @@ test('discover infers reasoning support and window fields from /models metadata'
     { id: 'windows-len', max_model_len: 32000 },
     { id: 'output-over-window', context_length: 4096, max_tokens: 999999 },
     { id: 'kept', supported_parameters: ['reasoning'], context_length: 999999 },
-  ] }) });
+  ] });
   const provider = { id: 'p', name: 'Provider', baseUrl: 'https://provider.invalid/v1/', apiKey: 'fixture-secret',
     models: [{ id: 'kept', label: 'Saved', efforts: [], contextWindow: 200000, maxOutputTokens: 32768, reasoningEffort: false }] };
   const data = await Promise.resolve().then(() => {
@@ -199,7 +200,7 @@ test('url mode drives the request URL and dual-sends credential headers', async 
   const requests = [];
   const request = async (url, options) => {
     requests.push({ url: String(url), headers: { ...options.headers } });
-    return { ok: true, json: async () => ({ data: [{ id: 'm' }] }) };
+    return jsonResponse({ data: [{ id: 'm' }] });
   };
   const provider = { id: 'p', name: 'P', baseUrl: 'https://api.moonshot.cn/anthropic/v1', apiFormat: 'anthropic',
     apiKey: 'fixture-secret', modelsMode: 'url', modelsUrl: 'https://api.moonshot.cn/v1/models', models: [] };
@@ -215,7 +216,7 @@ test('a legacy config with modelsUrl but no mode still reads as url mode', async
   const requests = [];
   const request = async (url, options) => {
     requests.push({ url: String(url), headers: { ...options.headers } });
-    return { ok: true, json: async () => ({ data: [{ id: 'm' }] }) };
+    return jsonResponse({ data: [{ id: 'm' }] });
   };
   const provider = { id: 'p', name: 'P', baseUrl: 'https://x.invalid/v1', apiFormat: 'openai',
     apiKey: 'fixture-secret', modelsUrl: 'https://models.invalid/v1/models', models: [] };
@@ -228,7 +229,7 @@ test('auto mode keeps the request URL and headers exactly as before', async () =
   const requests = [];
   const request = async (url, options) => {
     requests.push({ url: String(url), headers: { ...options.headers } });
-    return { ok: true, json: async () => ({ data: [] }) };
+    return jsonResponse({ data: [] });
   };
   const anthropic = { id: 'p', name: 'P', baseUrl: 'https://a.invalid/v1', apiFormat: 'anthropic', apiKey: 'fixture-secret', modelsMode: 'auto', models: [] };
   await discover(anthropic, { request });
@@ -249,7 +250,7 @@ test('an anthropic override paginates with after_id only, never with limit', asy
     const page = requests.length === 1
       ? { data: [{ id: 'm1' }], has_more: true, last_id: 'L1' }
       : { data: [{ id: 'm2' }], has_more: false };
-    return { ok: true, json: async () => page };
+    return jsonResponse(page);
   };
   const provider = { id: 'p', name: 'P', baseUrl: 'https://api.moonshot.cn/anthropic/v1', apiFormat: 'anthropic',
     apiKey: 'fixture-secret', modelsMode: 'url', modelsUrl: 'https://api.moonshot.cn/v1/models', models: [] };
@@ -260,4 +261,95 @@ test('an anthropic override paginates with after_id only, never with limit', asy
   assert.equal(requests[1].headers['x-api-key'], 'fixture-secret', 'later pages keep the credential headers');
   assert.equal(requests[1].headers.Authorization, 'Bearer fixture-secret');
   assert.deepEqual(provider.models.map(m => m.id), ['m1', 'm2'], 'both pages are collected');
+});
+
+test('an oversized streamed response hits the fixed limit and never mutates saved models', async () => {
+  const models = [{ id: 'original-model' }];
+  const provider = { name: 'P', baseUrl: 'https://p.invalid/v1', apiKey: 'fixture-secret', models };
+  const oversized = new Uint8Array(4 * 1024 * 1024 + 1);
+  oversized.fill(32);
+  await assert.rejects(
+    discover(provider, { request: async () => new Response(oversized, { status: 200 }) }),
+    error => error.code === 'model_discovery_limit');
+  assert.equal(provider.models, models);
+});
+
+test('paginated discovery shares one total timeout budget and never mutates on timeout', async t => {
+  const models = [{ id: 'original-model' }];
+  const provider = { name: 'P', baseUrl: 'https://p.invalid/v1', apiKey: 'fixture-secret', apiFormat: 'anthropic', models };
+  const timers = [];
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    const controller = new AbortController();
+    timers.push({ ms, controller });
+    return controller.signal;
+  });
+  let calls = 0;
+  const request = (url, { signal }) => {
+    calls++;
+    if (calls === 1) return jsonResponse({ data: [{ id: 'page-1' }], has_more: true, last_id: 'cursor-1' });
+    return new Promise((_, reject) => {
+      if (signal.aborted) reject(signal.reason);
+      else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+  };
+  const pending = discover(provider, { request, timeoutMs: 1234 });
+  for (let index = 0; index < 20 && calls < 2; index++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 2);
+  const total = timers.find(entry => entry.ms === 1234);
+  assert.ok(total, 'the discovery-wide budget is the controlled timer');
+  const timeout = new Error('The operation timed out');
+  timeout.name = 'TimeoutError';
+  total.controller.abort(timeout);
+  await assert.rejects(pending, error => error.code === 'model_discovery_timeout');
+  assert.equal(provider.models, models);
+});
+
+test('a repeated anthropic cursor is incomplete and never mutates saved models', async () => {
+  const models = [{ id: 'original-model' }];
+  const provider = { name: 'P', baseUrl: 'https://p.invalid/v1', apiKey: 'fixture-secret', apiFormat: 'anthropic', models };
+  await assert.rejects(discover(provider, {
+    request: async () => jsonResponse({ data: [{ id: 'm' }], has_more: true, last_id: 'same-cursor' }),
+  }), error => error.code === 'model_discovery_incomplete');
+  assert.equal(provider.models, models);
+});
+
+test('an anthropic page twenty that still has more is incomplete and never mutates saved models', async () => {
+  const models = [{ id: 'original-model' }];
+  const provider = { name: 'P', baseUrl: 'https://p.invalid/v1', apiKey: 'fixture-secret', apiFormat: 'anthropic', models };
+  let calls = 0;
+  const request = async () => {
+    calls++;
+    return jsonResponse({ data: [{ id: 'm' + calls }], has_more: true, last_id: 'cursor-' + calls });
+  };
+  await assert.rejects(discover(provider, { request }), error => error.code === 'model_discovery_incomplete');
+  assert.equal(calls, 20);
+  assert.equal(provider.models, models);
+});
+
+test('a valid wrapped anthropic response still fetches both pages', async () => {
+  const urls = [];
+  const request = async url => {
+    urls.push(String(url));
+    const first = urls.length === 1;
+    return jsonResponse({ code: 0, message: 'OK', data: first
+      ? { data: [{ id: 'm1' }], has_more: true, last_id: 'cursor-1' }
+      : { data: [{ id: 'm2' }], has_more: false } });
+  };
+  const provider = { name: 'P', baseUrl: 'https://p.invalid/v1', apiKey: 'fixture-secret', apiFormat: 'anthropic', models: [] };
+  assert.equal(await discover(provider, { request }), 2);
+  assert.equal(urls.length, 2);
+  assert.deepEqual(provider.models.map(m => m.id), ['m1', 'm2']);
+});
+
+test('safeError exposes only fixed copy for bounded-discovery failures', () => {
+  for (const [code, fragment] of [
+    ['model_discovery_limit', '响应或模型数量限制'],
+    ['model_discovery_incomplete', '未完成模型列表分页'],
+    ['model_discovery_timeout', '模型发现超时'],
+  ]) {
+    const safe = safeError(Object.assign(new Error('SECRET upstream detail'), { code }));
+    assert.equal(safe.code, code);
+    assert.match(safe.message, new RegExp(fragment));
+    assert.ok(!JSON.stringify(safe).includes('SECRET'));
+  }
 });

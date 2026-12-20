@@ -8,7 +8,7 @@ const root = '/tmp/watchdog-fixture-root';
 const service = rootIdentity(root).service;
 const rootId = rootIdentity(root).rootId;
 
-function fixture({ probeResults = [], ensureError = null, intervalMs = 20000, restartCooldownMs = 30000 } = {}) {
+function fixture({ probeResults = [], ensureError = null, intervalMs = 20000, restartCooldownMs = 30000, restartTimeoutMs } = {}) {
   const events = [];
   const calls = { fetch: 0, ensure: 0, scheduled: [] };
   let clock = 100000;
@@ -24,9 +24,10 @@ function fixture({ probeResults = [], ensureError = null, intervalMs = 20000, re
       throw error;
     }
     return { ok: next.ok !== false, json: async () => {
-      if (next.mismatch === 'service') return { service: 'other', rootId, proxyReady: true };
-      if (next.mismatch === 'root') return { service, rootId: 'foreign-root', proxyReady: true };
-      return { service, rootId, proxyReady: next.proxyCold === true ? false : true };
+      const ready = { proxyProtocol: 1, upstreamProtocol: 2, upstreamReady: next.upstreamCold !== true };
+      if (next.mismatch === 'service') return { service: 'other', rootId, proxyReady: true, ...ready };
+      if (next.mismatch === 'root') return { service, rootId: 'foreign-root', proxyReady: true, ...ready };
+      return { service, rootId, proxyReady: next.proxyCold === true ? false : true, ...ready };
     } };
   };
   const ensure = async options => { calls.ensure += 1; calls.ensureOptions = options;
@@ -35,7 +36,7 @@ function fixture({ probeResults = [], ensureError = null, intervalMs = 20000, re
   const schedule = (fn, ms) => { calls.scheduled.push(ms); return { unref() {} }; };
   const unschedule = () => {};
   const watchdog = createBackendWatchdog({ root, extensionPath: '/tmp/ext', log: (event, data) => events.push([event, data]),
-    intervalMs, restartCooldownMs, ensure, fetchImpl, now: () => clock, schedule, unschedule });
+    intervalMs, restartCooldownMs, restartTimeoutMs, ensure, fetchImpl, now: () => clock, schedule, unschedule });
   const api = { watchdog, events, calls, advance: ms => { clock += ms; }, setClock: value => { clock = value; },
     setEnsureImpl: fn => { state.ensureImpl = fn; } };
   state.ensureImpl = null;
@@ -130,7 +131,7 @@ test('a missing ensure disables the watchdog instead of crashing', async () => {
   const events = [];
   let fetched = 0;
   const watchdog = createBackendWatchdog({ root, extensionPath: '/tmp/ext', log: (event, data) => events.push([event, data]),
-    fetchImpl: async () => { fetched += 1; return { ok: true, json: async () => ({ service, rootId, proxyReady: true }) }; } });
+    fetchImpl: async () => { fetched += 1; return { ok: true, json: async () => ({ service, rootId, proxyReady: true, upstreamProtocol: 2, upstreamReady: true }) }; } });
   watchdog.start();
   await watchdog.check();
   assert.equal(fetched, 0, 'no probing without an ensure path');
@@ -200,6 +201,17 @@ test('a proxy-cold backend is a proxy miss even when identity matches', async ()
   const miss = events.find(([event]) => event === 'backend-watchdog-miss');
   assert.ok(miss, 'a backend without a synced policy cannot serve');
   assert.equal(miss[1].phase, 'proxy');
+});
+
+test('an upstream-cold backend is an upstream miss even when proxy readiness is true', async () => {
+  const { watchdog, events, calls } = fixture({ probeResults: [{ upstreamCold: true }, { upstreamCold: true }, { ok: true }] });
+  await watchdog.check();
+  await watchdog.check();
+  assert.equal(calls.ensure, 1, 'the second consecutive upstream miss starts one bounded recovery');
+  const misses = events.filter(([event, data]) => event === 'backend-watchdog-miss' && data.phase === 'upstream');
+  assert.equal(misses.length, 2);
+  await watchdog.check();
+  assert.equal(calls.ensure, 1, 'a healthy probe after recovery does not restart again');
 });
 
 test('a healthy-looking response after a failed recovery still retries instead of adopting the backend', async () => {

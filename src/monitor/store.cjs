@@ -126,19 +126,24 @@ function createMonitor({ root, databasePath = path.join(os.homedir(), '.local/sh
       .finally(() => { pendingWrites--; });
     return queue;
   };
+  const appendFallback = async line => {
+    try {
+      await fs.promises.mkdir(root, { recursive: true, mode: 0o700 });
+      await fs.promises.appendFile(file, line, { mode: 0o600 });
+    } catch {
+      throw Object.assign(new Error('monitor_write_failed'), { monitorOp: 'append' });
+    }
+  };
   const compact = (snapshotRecords, fallbackLine) => enqueue(async () => {
     if (storageError) {
       if (fallbackLine === undefined) return;
-      try {
-        await fs.promises.mkdir(root, { recursive: true, mode: 0o700 });
-        await fs.promises.appendFile(file, fallbackLine, { mode: 0o600 });
-      } catch (error) { throw Object.assign(new Error('monitor_write_failed'), { monitorOp: 'append' }); }
+      await appendFallback(fallbackLine);
       return;
     }
-    await fs.promises.mkdir(root, { recursive: true, mode: 0o700 });
     const temporary = file + '.' + randomUUID() + '.tmp';
     let handle, created = false;
     try {
+      await fs.promises.mkdir(root, { recursive: true, mode: 0o700 });
       handle = await fs.promises.open(temporary, 'wx', 0o600);
       created = true;
       await handle.writeFile(snapshotRecords.map(r => JSON.stringify(r)).join('\n') + '\n');
@@ -148,6 +153,7 @@ function createMonitor({ root, databasePath = path.join(os.homedir(), '.local/sh
     } catch (error) {
       if (handle) await handle.close().catch(() => {});
       if (created) await fs.promises.rm(temporary, { force: true }).catch(() => {});
+      if (fallbackLine !== undefined) await appendFallback(fallbackLine);
       throw error;
     }
   }, 'compact-failed');

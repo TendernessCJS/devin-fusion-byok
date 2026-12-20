@@ -92,6 +92,30 @@ test('direct mode releases each completed tunnel entry before resolving', async 
   assert.deepEqual(manager.status(), []);
 });
 
+test('a synchronous direct READY disposes only the returned stdout subscription', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fusion-sync-ready-'));
+  fs.writeFileSync(controlFile(root), JSON.stringify({ rootId: 'root-test' }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const child = { stdinEnded: 0, stderrRegistrations: 0,
+    stdin: { end() { child.stdinEnded += 1; }, write() {} },
+    onExit: new Promise(() => {}) };
+  const stdoutSubscription = { disposed: 0, dispose() { stdoutSubscription.disposed += 1; } };
+  child.stdout = { onDidReceiveMessage(fn) {
+    fn(Buffer.from('READY:39842:direct\n'));
+    return stdoutSubscription;
+  } };
+  child.stderr = { onDidReceiveMessage() { child.stderrRegistrations += 1; return { dispose() {} }; } };
+  const workspace = { getRemoteExecServer: async () => ({ spawn: async () => child }) };
+  const manager = createRemoteTunnelManager({ root, workspace, port: 39842, vscode: { workspace: {} } });
+  t.after(() => manager.dispose());
+
+  assert.equal(await manager.ensureTunnel('ssh-remote+host'), 39842);
+  assert.equal(stdoutSubscription.disposed, 1);
+  assert.equal(child.stderrRegistrations, 0, 'a synchronously closed direct entry never registers stderr');
+  assert.equal(child.stdinEnded, 1);
+  assert.deepEqual(manager.status(), []);
+});
+
 test('SSH spawn and resolver wrappers are scoped, reversible and do not wait for tunnel setup', async () => {
   const vm = require('node:vm'), module = { exports: {} }, calls = [], registrations = [];
   const child = { spawn(...args) { calls.push(args); return 'spawned'; } };
@@ -204,4 +228,135 @@ test('WSL resolver fallback handles empty windows, CRLF and direct reprobes', as
   assert.equal(await handle.resolveRemoteServerUrl({ kind: 'wsl', distro: 'Debian' }), 'http://127.0.0.1:39842');
   assert.equal(calls.length, 2); assert.ok(calls.every(value => value === 'wsl+Debian'));
   handle.dispose(); assert.equal(ssh.registerRemoteAuthorityResolver, sshOriginal); assert.equal(wsl.registerRemoteAuthorityResolver, wslOriginal);
+});
+
+function syntheticRoot(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fusion-tunnel-timeout-'));
+  fs.writeFileSync(controlFile(root), JSON.stringify({ rootId: 'root-test' }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+const remoteVscode = { workspace: { workspaceFolders: [{ uri: { scheme: 'vscode-remote', authority: 'ssh-remote+host' } }] } };
+const microtasks = async (count = 10) => { for (let index = 0; index < count; index++) await new Promise(resolve => setImmediate(resolve)); };
+
+test('a hung getRemoteExecServer rejects at the injected startup timeout and resets the entry map', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const root = syntheticRoot(t);
+  const workspace = { getRemoteExecServer: () => new Promise(() => {}) };
+  const manager = createRemoteTunnelManager({ root, workspace, vscode: remoteVscode, startupTimeoutMs: 1000 });
+  t.after(() => manager.dispose());
+  const pending = manager.ensureTunnel('ssh-remote+host');
+  const outcome = pending.then(() => 'resolved', error => error.message);
+  t.mock.timers.tick(999);
+  await microtasks();
+  assert.equal(await Promise.race([outcome, Promise.resolve('pending')]), 'pending');
+  t.mock.timers.tick(1);
+  assert.equal(await outcome, 'remote_tunnel_timeout');
+  assert.deepEqual(manager.status(), [], 'the timed-out preflight entry is removed');
+});
+
+test('a hung spawn rejects at the injected startup timeout and resets the entry map', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const root = syntheticRoot(t);
+  const workspace = { getRemoteExecServer: async () => ({ spawn: () => new Promise(() => {}) }) };
+  const manager = createRemoteTunnelManager({ root, workspace, vscode: remoteVscode, startupTimeoutMs: 1000 });
+  t.after(() => manager.dispose());
+  const pending = manager.ensureTunnel('ssh-remote+host');
+  t.mock.timers.tick(1000);
+  await assert.rejects(pending, /remote_tunnel_timeout/);
+  assert.deepEqual(manager.status(), []);
+});
+
+test('a child returning after startup timeout has stdin ended exactly once and no listeners attached', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const root = syntheticRoot(t);
+  let finishSpawn;
+  const child = { stdinEnded: 0, stdoutAttached: 0, stderrAttached: 0,
+    stdin: { end() { child.stdinEnded += 1; }, write() {} },
+    stdout: { onDidReceiveMessage() { child.stdoutAttached += 1; return { dispose() {} }; } },
+    stderr: { onDidReceiveMessage() { child.stderrAttached += 1; return { dispose() {} }; } },
+    onExit: new Promise(() => {}) };
+  const workspace = { getRemoteExecServer: async () => ({ spawn: () => new Promise(resolve => { finishSpawn = () => resolve(child); }) }) };
+  const manager = createRemoteTunnelManager({ root, workspace, vscode: remoteVscode, startupTimeoutMs: 1000 });
+  t.after(() => manager.dispose());
+  const pending = manager.ensureTunnel('ssh-remote+host');
+  await microtasks();
+  t.mock.timers.tick(1000);
+  await assert.rejects(pending, /remote_tunnel_timeout/);
+  finishSpawn();
+  await microtasks();
+  assert.equal(child.stdinEnded, 1);
+  assert.equal(child.stdoutAttached, 0);
+  assert.equal(child.stderrAttached, 0);
+});
+
+test('disposing the manager rejects a pending preflight before the host call finishes', async t => {
+  const root = syntheticRoot(t);
+  let hostFinished = false;
+  const workspace = { getRemoteExecServer: () => new Promise(resolve => setTimeout(() => { hostFinished = true; resolve(null); }, 1000)) };
+  const manager = createRemoteTunnelManager({ root, workspace, vscode: remoteVscode, startupTimeoutMs: 15000 });
+  const pending = manager.ensureTunnel('ssh-remote+host');
+  manager.dispose();
+  await assert.rejects(pending, /remote_tunnel_disposed/);
+  assert.equal(hostFinished, false, 'rejection does not wait for getRemoteExecServer');
+});
+
+function readyChild(mode, port = 39842) {
+  const child = { stdinEnded: 0, writes: 0,
+    stdin: { end() { child.stdinEnded += 1; }, write() { child.writes += 1; } },
+    onExitPromise: null,
+  };
+  child.stdout = { onDidReceiveMessage(fn) { child.emitReady = () => fn(Buffer.from(`READY:${port}:${mode}\n`)); return { dispose() {} }; } };
+  child.stderr = { onDidReceiveMessage() { return { dispose() {} }; } };
+  child.onExit = new Promise(resolve => { child.finish = () => resolve({ status: 0, signal: null }); });
+  return child;
+}
+
+test('a current stdio tunnel exit notifies loss exactly once; direct close never does', async t => {
+  const root = syntheticRoot(t);
+  const losses = [];
+  const stdio = readyChild('stdio');
+  const workspace = { getRemoteExecServer: async () => ({ spawn: async () => stdio }) };
+  const manager = createRemoteTunnelManager({ root, workspace, vscode: remoteVscode,
+    onCurrentTunnelLost: () => losses.push('lost') });
+  t.after(() => manager.dispose());
+  const pending = manager.ensureTunnel('ssh-remote+host');
+  await microtasks();
+  stdio.emitReady();
+  assert.equal(await pending, 39842);
+  stdio.finish();
+  await microtasks();
+  assert.deepEqual(losses, ['lost']);
+  await microtasks();
+  assert.deepEqual(losses, ['lost'], 'the close path notifies once');
+
+  const directRoot = syntheticRoot(t);
+  const direct = readyChild('direct');
+  const directWorkspace = { getRemoteExecServer: async () => ({ spawn: async () => direct }) };
+  const directManager = createRemoteTunnelManager({ root: directRoot, workspace: directWorkspace, vscode: remoteVscode,
+    onCurrentTunnelLost: () => losses.push('direct') });
+  t.after(() => directManager.dispose());
+  const directPending = directManager.ensureTunnel('ssh-remote+host');
+  await microtasks();
+  direct.emitReady();
+  assert.equal(await directPending, 39842);
+  await microtasks();
+  assert.deepEqual(losses, ['lost'], 'direct mode is a receipt, not a live stdio tunnel');
+});
+
+test('deliberate dispose of a live stdio tunnel does not report spontaneous loss', async t => {
+  const root = syntheticRoot(t);
+  const losses = [];
+  const child = readyChild('stdio');
+  const workspace = { getRemoteExecServer: async () => ({ spawn: async () => child }) };
+  const manager = createRemoteTunnelManager({ root, workspace, vscode: remoteVscode,
+    onCurrentTunnelLost: () => losses.push('lost') });
+  const pending = manager.ensureTunnel('ssh-remote+host');
+  await microtasks();
+  child.emitReady();
+  assert.equal(await pending, 39842);
+  manager.dispose();
+  await microtasks();
+  assert.deepEqual(losses, []);
+  assert.equal(child.stdinEnded, 1);
 });

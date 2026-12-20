@@ -17,6 +17,7 @@
 // Logs carry codes, phases and counts only — never payloads or credentials.
 const { rootIdentity } = require('../contract.cjs');
 const { PORT } = require('../port.cjs');
+const { UPSTREAM_PROTOCOL } = require('../upstream-origin.cjs');
 
 function createBackendWatchdog({ root, extensionPath, log = () => {}, port = PORT, intervalMs = 20000,
   probeTimeoutMs = 1500, restartCooldownMs = 30000, restartTimeoutMs = 15000, ensure, fetchImpl = fetch, now = Date.now,
@@ -53,6 +54,7 @@ function createBackendWatchdog({ root, extensionPath, log = () => {}, port = POR
           if (stopped) return;
           if (!health) { phase = 'probe_failed'; }
           else if (health.service !== service || health.rootId !== rootId) phase = 'identity';
+          else if (health.upstreamProtocol !== UPSTREAM_PROTOCOL || health.upstreamReady !== true) phase = 'upstream';
           else if (health.proxyReady !== true || needsRecovery) phase = 'proxy';
         } else {
           phase = 'http';
@@ -66,7 +68,8 @@ function createBackendWatchdog({ root, extensionPath, log = () => {}, port = POR
           if (errno) { phase = 'connect'; code = errno; }
         }
       }
-      if (health && health.service === service && health.rootId === rootId && health.proxyReady === true && !needsRecovery) {
+      if (health && health.service === service && health.rootId === rootId && health.proxyReady === true &&
+        health.upstreamProtocol === UPSTREAM_PROTOCOL && health.upstreamReady === true && !needsRecovery) {
         if (failures > 0) try { log('backend-watchdog-recovered', { failures }); } catch {}
         failures = 0;
         lastOkAt = now();

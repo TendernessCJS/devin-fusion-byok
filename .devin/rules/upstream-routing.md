@@ -1,110 +1,101 @@
 ---
-description: backend 转发目标（upstream origin）与原生 apiServerUrl 的契约、校验与观测落点——排查「转发打到了哪里」、改 backend 转发目标或上游控制面时必读
+description: backend 转发目标（upstream origin）与原生 auth-status 上游的契约、确认门控、校验与观测落点——排查「转发打到了哪里」、改 backend 转发目标或上游控制面时必读
 trigger: model_decision
 ---
 
 # 上游转发目标（upstream routing）
 
-backend 转发非拦截 RPC 时，目标 origin **不是常量**，而是跟随原生 `codeium.apiServerUrl`：未设置即
-`https://server.codeium.com`（`DEFAULT_UPSTREAM`）。
+backend 转发非拦截 RPC 的目标 origin **不是启动默认值，也不是进程扫描结果**：生产 backend 冷启动为
+originless，只有宿主确认原生 auth-status 里的 `apiServerUrl` 并显式提交后才会转发。显式 `null` 才是
+“已确认的默认 SaaS”；“没有提交”与“默认 SaaS”必须严格区分。
 
-## 契约
+## backend 协议与门禁
 
-- 宿主经 `POST /_runtime/upstream` 推送，body 只有 `{ origin }`：**只传 URL 不传凭据**。
-- `/health` 用 `upstreamProtocol: 1` 声明能力位；旧 backend 无此字段，宿主跳过而不是报错。
-- 推送前宿主校验：health 的 `service`/`rootId` 与 `rootIdentity(root)` 一致、`instanceId` 存在，控制文件
-  `rootId`/`instanceId`/`sourceId` 三项与 health 一致，令牌为 64-hex。任一不符记 `identity`。
-- origin 校验（`resolveUpstreamOrigin`，实现 `src/runtime/upstream-origin.cjs`，**激活侧解析与 backend 共用同一份**）：
-  只接受 `https:`；`http:` 仅限回环 host（`localhost`/`127.0.0.1`/`::1`）；
-  拒 userinfo、query、hash、畸形 URL、backend 自身回环端口；保留路径前缀并去尾斜杠。
-- **状态按 backend 实例隔离**（`startBackend()` 内的闭包变量）：放到模块级会让同进程两个实例共享一个推送值。
-- 唯一写入点是 `activation/enable.cjs`：激活后触发一次 + 订阅这四个键（`codeium.apiServerUrl`/`devin.portalUrl`/`windsurf.portalUrl`/`windsurf.serviceUrl`），每次触发跑收敛窗口并以代际取消旧窗口，同 `(origin, source)` 去重不发；别在别处重复写。
-- **每次触发都以代际取消上一代**：新触发先 `upstreamPushAbort.abort()` 旧 controller，signal 直达
-  `resolveEffectiveOriginWhenAvailable`（中止收敛窗口与窗口内 `ps`/`sleep`）与 `pushUpstream`（中止在途 POST
-  与重试等待）；解析完成后与串行化提交点（`serializePush`）各再校验一次代际——旧代际既不发 POST 也不
-  覆盖 `upstreamPushedKey`。`teardown` 同样 abort 在途推送。曾实测复现：旧 resolver 晚于新 resolver
-  resolve 会把 backend 指回旧 origin 并改写去重键，故这几处校验一处都不能省。
-- **去重键在进入 POST 前作废**：`upstreamPushedKey` 只在「代际校验后、真正调用 `pushUpstream` 前」清为
-  `undefined`——POST 一经发出，远端状态即不可确定，被取消/失败的推送不得沿用旧键（否则 A→B→A 里 backend
-  停在 B 而键声称 A）。resolver 阶段的取消不清键（键仍可信）。`pushUpstream` 的重试等待同样可中断：
-  每次 attempt 前先查 `signal.aborted`，pre-aborted 连 `/health` 都不发。
-- **转发判定用逻辑 RPC 路径**：`forward()` 的目录增强 / team-settings 白名单 / 流式空闲预算按 `rpc` 选项
-  （backend 传入的 `incoming.pathname`）判定，不是 `target.pathname`——后者携带部署前缀
-  （`/_route/api_server/exa...`），曾让 `CATALOG` 的 `^` 锚定与 `TEAM_SETTINGS_RPC` 全等同时失效，
-  HTTP 仍 200 但 BYOK 静默消失、无 `catalog` 事件。前缀本身仍原样进真实上游请求。排查「带前缀的部署上
-  BYOK 消失」先看这里。
+- `UPSTREAM_PROTOCOL = 2` 由 `src/runtime/upstream-origin.cjs` 唯一导出，backend、host client、
+  enable/watchdog/verifier 共用。`/health` 同时报告 `upstreamProtocol` 与 `upstreamReady`；旧 backend
+  没有该能力位时宿主按 `unsupported` 处理，不得当作成功。
+- `startBackend` 生产路径不传 `initialUpstream`：`upstreamOrigin` 初始为 `null`，`upstreamReady=false`。
+  测试夹具要模拟“显式 SaaS”时传 `initialUpstream:null`；省略它表示生产冷启动，二者语义不同。
+- `POST /_runtime/upstream` body 必须**自有** `origin` 字段：缺失是 invalid payload，不改变现状；`null`
+  是 deliberate commit，提交后解析成 `DEFAULT_UPSTREAM`；自定义值经 `resolveUpstreamOrigin` 校验。只传 URL，
+  不传凭据；origin 只留在内存，不持久化。
+- origin 校验（激活侧解析与 backend 共用 `resolveUpstreamOrigin`）：只接受 `https:`；`http:` 仅限回环
+  host；拒 userinfo、query、hash、畸形 URL、backend 自身回环端口；保留路径前缀并去尾斜杠。
+- 每请求固定 `upstreamOrigin` 快照；只在 `upstreamForward` 内构造 `new URL(origin + rpc + incoming.search)`。
+  安全检查顺序不得变：先代理缺失 503 `proxy_unavailable`，再 originless 503 `upstream_unavailable`；
+  两者都不得产生任何上游连接。`AssignModel` 与自有 `GetChatMessage` 拦截可以独立于 native routing 工作。
+- **转发判定用逻辑 RPC 路径**：目录增强 / team-settings 白名单 / 流式空闲预算按 `rpc` 判定，不是
+  `target.pathname`——后者携带部署前缀；前缀本身仍原样进真实上游请求。
 
-## 观测落点（最容易判错的一节）
+## 宿主侧 origin 确认
+
+- `src/activation/effective-origin.cjs` 只读本机 auth-store SQLite 中 `windsurfAuthStatus` 的
+  `apiServerUrl` 投影（`node:sqlite` 只读连接；键或值缺失、JSON 非法、库里无值、读取失败都为
+  `source:'unconfirmed'`）。实现不得改成进程扫描、deployment default、用户/工作区 portal 猜测或强制 SaaS。
+- 读到字符串后仍走 `resolveUpstreamOrigin`；值等于 `DEFAULT_UPSTREAM` 时推送 `origin:null`，否则推送规范化
+  自定义 origin。合法确认的 `source` 当前只有 `auth-status`；`unconfirmed` 表示**没有证据**，不是默认上游。
+- `resolveEffectiveOriginWhenAvailable` 用 250/750/1500 ms 的有界重试吸收激活早于 auth-status 落盘的窗口；
+  `immediate` 可跳过等待（watchdog），caller signal 与 `shouldContinue` 可随时终止。未确认时不发 POST，
+  宿主记录/返回 `{ok:false,reason:'unconfirmed',source:'unconfirmed'}`。
+- `codeium.apiServerUrl`、`devin.portalUrl`、`windsurf.portalUrl`、`windsurf.serviceUrl`、
+  `devin.environment` 的配置订阅只是**唤醒信号**：事件触发重新读 auth-status，不作为 origin 来源。
+  尤其不要恢复“手写 `codeium.apiServerUrl` 生效”的旧假设。
+- 测试只能造 synthetic SQLite/fixture；不得读取真实用户 auth DB。
+
+## 生命周期与唯一写入点
+
+- 唯一写入点是 `activation/enable.cjs` 的 session 内 `triggerPush`/`syncUpstream`：激活后强制同步一次，
+  配置事件热触发；同 `(activationGeneration, origin, source)` 去重不发。别在 auth-status、backend 或 remote
+  侧另写第二套推送。
+- 本地 native 激活必须先 `syncUpstream({force:true})` 成功，再做 proxy 同步与任何托管设置写入；失败置
+  `backendStatus='upstream_unavailable'` 并抛 `RuntimeError('upstream_unavailable')`。await 后仍要重新检查
+  激活代次与 liveness。
+- 兼容旧 backend 提前服务时，replacement 到达后也必须先强制 upstream、再强制 proxy；只有 proxyProtocol=1、
+  proxyReady=true、upstreamProtocol=2、upstreamReady=true 的旧实例才允许 native 提前采用。upstream 失败不得
+  落到“proxy-ready 但 originless”的运行态。
+- watchdog 健康采用同一双重门：`upstreamProtocol===2 && upstreamReady===true` 且 proxy ready；缺 upstream
+  时 miss `phase:'upstream'`。重启恢复必须先 `syncUpstream({force:true,signal,immediate:true})`、再强制 proxy，
+  两段都成功才清除恢复标记。
+- remote 窗口**永远不解析或选择 origin**，也不允许提前采用；只能使用最终 health 已证明 protocol 2 且
+  `upstreamReady:true` 的共享桌面 backend。它不证明远端账号/租户身份，也不得声称真实远端操作已验收。
+- **每次触发都以代际取消上一代**：新触发 abort 旧 controller，signal 直达 resolver 与 `pushUpstream`；
+  解析完成后与串行提交点各再校验一次。`upstreamPushedKey` 只在 POST 前失效，成功后才重记——被取消/失败的
+  推送不得沿用旧键（A→B→A 里 backend 可能停在 B）。resolver 阶段取消不清键；去重命中不写日志。
+- `pushUpstream` 的连接层失败与可重试 identity detail 共用 100/250/500 ms 有界重试，最多 4 次；每次 attempt
+  前先查 signal，pre-aborted 连 `/health` 都不发。不要把 success 伪装出来。
+
+## 观测落点
 
 | 事件 | 落点 | 说明 |
 | --- | --- | --- |
-| `upstream-push` | 扩展 **output channel「Devin Fusion BYOK」** | 宿主侧，成功 `{ok:true,custom,source}`、失败 `{ok:false,reason,source,code?,detail?}`；channel 落盘到 `~/Library/Application Support/Devin/logs/<启动会话>/window<N>/exthost/output_logging_*/1-Devin Fusion BYOK.log`，事后可查 |
-| `upstream-origin` | backend `runtime.log` | 只有 backend **真的收到**推送才写，`{custom}` |
-| `upstream-push.json` | `<globalStorage>/upstream-push.json` | 宿主侧收据 `{at, ok, custom|reason, source, code?, detail?}`，事后可判 |
-| `upstream-push-skipped` | 扩展 output channel | 推送被代际取消，每触发至多一条，`reason: disabled|superseded`；去重命中不写日志，靠它区分 |
-| `origin-ls-rejected` | 扩展 output channel | `dropped: ['bundle'|'flag'|'origin']` 去重排序；仅在「看到 LS 行但一个都没能采纳」时出现，正常安装不产生 |
+| `upstream-push` | 扩展 output channel「Devin Fusion BYOK」 | 成功 `{ok:true,custom,source}`；失败 `{ok:false,reason,source,code?,detail?}`；`source` 是枚举，不含 host |
+| `upstream-origin` | backend `runtime.log` | 只有 backend 真收到推送才写，`{custom}` |
+| `upstream-push.json` | `<globalStorage>/upstream-push.json` | 宿主侧推送结果收据 `{at, ok, custom\|reason, source, code?, detail?}`（包括未到达 POST 的失败）；origin 永不落盘 |
+| `upstream-push-skipped` | 扩展 output channel | 推送被代际取消，每触发至多一条，`reason: disabled\|superseded`；去重命中不写日志 |
 
-- **payload 一律不含 host/origin**（租户域名不得进日志），别为排障加。
-- 去重命中时**不写日志也不写收据**——「没有新收据」不等于没触发，判活看触发侧的 generation 语义。
-- 「`runtime.log` 里没有 `upstream-origin`」只说明推送**没到达 backend**，不说明没尝试过——看 `upstream-push.json`。
-- `custom` = 「与默认上游不同」，不是「设成功了」：推默认值或 `null` 都记 `false`。
-- `reason`：`unavailable`=连不上或 4 s 超时、`identity`=身份或控制文件不符、`unsupported`=旧 backend、
-  `invalid`=origin 被拒（400）、`rejected`=其它非 2xx。连接层失败还会带 `code`（如 `ECONNREFUSED`、
-  `UND_ERR_SOCKET`），**不含 host**。
-- **连接层失败必须重试**：激活推送落在「新 backend 在同端口替换旧实例」的窗口里，此时连接池里的 keep-alive
-  socket 已经死了（与 `native-models-sync` 同一陷阱）。`pushUpstream` 对 `isConnectionFailure` 重试 4 次、
-  退避 100/250/500 ms；不要把它改回单次发送——2026-10-27 实测，单次发送在两次重载里都以 `unavailable` 失败。
+- payload 一律不含 host/origin（租户域名不得进日志），别为排障加。
+- 去重命中时不写日志也不写收据；`unconfirmed` 在进入 `pushUpstream` 前停止，因此也只留 output channel、
+  不写新收据。「没有新收据」不等于没触发。「`runtime.log` 没有 `upstream-origin`」只说明推送没到达 backend，
+  不说明没尝试过——看 output channel 与收据。
+- `custom` =「与默认上游不同」，不是「设成功了」：显式推默认值记 `false`。
+- `reason`：`unconfirmed`=没有可信 auth-status origin、`unavailable`=连不上或超时、`identity`=身份或控制文件
+  不符、`unsupported`=旧 backend、`invalid`=origin 被拒、`rejected`=其它非 2xx。连接层失败可带 `code`，
+  但不得带 host。
+- identity `detail` 分级：不可重试 `service`/`root`；可重试 `control`/`instance`/`source`/`token`/
+  `post-instance`。`retriable` 只作内部控制流，绝不进日志或收据。
 
-## 原生设置的两个键（2026-10-27 产物核对）
+## 已退役的 LS/portal 派生链（历史证据，不是现状）
 
-- `codeium.apiServerUrl` / `codeium.inferenceApiServerUrl` **不被任何扩展 `package.json` 贡献**（原生贡献的 44 个键
-  全在 `windsurf.*`/`devin.*` 下），所以没有设置界面——而且它们是**派生量**：配置 getter 对 `codeium.*`
-  命名空间直接短路到登录响应/portal 派生/部署默认，**用户手写 settings.json 被静默忽略**（2026-10-27 11:04
-  实测：手填 `inferenceApiServerUrl` 指向 stub，重载后 LS 参数仍是默认推理地址，stub 零请求）。
-- 真实取值链（`src/activation/effective-origin.cjs`，与原生同序）：① **LS 进程的 `--api_server_url`
-  启动参数**（`source:'ls-arg'`，登录响应/portal/默认三者其一已被原生折算进去）；② portal 派生
-  `devin.portalUrl`/`windsurf.portalUrl` → `${portal}/_route/api_server`（`source:'portal'`）；
-  `windsurf.serviceUrl` 是遗留键、原生只在迁移时读一次，作末位兜底；③ 部署默认（`source:'default'`，
-  推 `null` 复位）。`source` 枚举进日志与收据，origin 永不落盘。portal 由官方 `devin.setPortalUrl`
-  命令写入（InputBox → `windsurf.portalUrl` + `devin.portalUrl`）。
-- **LS 行匹配按命令位置 argv[0] + 同一 .app bundle 归属**：`ls` 行的 argv[0] 必须以
-  `/language_server_*` 结尾（中段提及该路径的行不算），且能从宿主 `process.execPath` 推出 `.app/` 前缀时
-  还要求可执行文件落在同一 bundle 内——另一安装的 LS 不得凭 pid 压过本窗口。bundle 归属是**安装级不是
-  窗口级**（同账号多窗口无法区分）；无法推出 bundle（测试、非 macOS）时只做命令位置约束。flag 只在
-  argv[0] 之后查。候选按 pid 降序逐个过 `resolveUpstreamOrigin`，首个合法者胜。
-- **收敛窗口** `resolveEffectiveOriginWhenAvailable`：激活比 LS 早约 1 秒（实测 11:19:07 推送 → 11:19:08
-  LS 才启动），首解析常落在 `default`；故按 0/2/5/10s 追加最多 3 次重解析，拿到非 `default` 立即停，
-  `shouldContinue`（宿主停用或更新的触发到达）为假即止。**去重**：同一代激活里 `(origin, source)`
-  与上次成功推送相同 → 不发 POST、不记日志；origin 变了才推。
-- 本机实测：`settings.json` 无任何 `codeium.*`，LS 拿到默认 `--api_server_url` 与
-  `--inference_api_server_url`，故推送 `null`、`custom:false`——SaaS 账号下该能力空跑。
-- `codeium.inferenceApiServerUrl` **已定案不接**（设计决定，不是待办）：它与 `apiServerUrl` 同为派生量——
-  无贡献键、无 UI 入口、手写 settings 被 `getConfig` 短路静默忽略（见上面 11:04 实测）；LS 自带
-  `--inference_api_server_url`，插件没有任何合法写入面。企业/EU 模式下它与 API 地址同值，只有部署
-  派生不同值才会分离——届时若要跟随，来源应是 LS 的推理参数而非该设置键。
-- **生产验证（收敛窗口已生效）**：2026-10-27 11:55 重载，LS 于 11:55:04 启动，持久收据最终为
-  `{ok:true, custom:false, source:'ls-arg'}`（at=03:55:09.115Z）——激活首解析落 `default`（早期收据被
-  覆盖），约 2s 后收敛到 `ls-arg`。窗口在生产链路生效，勿改回单次解析。
+2026-10-27 曾实测 LS `--api_server_url`、portal 派生、部署默认三级链及 0/2/5/10s 收敛窗口；也实测手写
+`codeium.apiServerUrl` 被原生 getter 静默忽略、单次激活推送会落在同端口交接的死 socket/旧实例窗口。
+这些记录解释了为什么保留有界重试、身份分级与去重纪律，但**LS 可执行文件已不在 shipped Devin 3.17.21 中，
+resolver 已不再读取 LS argv、portal 或部署默认**；不要把上述历史链路当当前行为引用，更不要恢复进程扫描。
 
-## 激活期推送的两种失败形态（2026-10-27 实证）
+## 上游代理与独立 backend
 
-- **(a) 死 socket → 连接层抛错**：池里的 keep-alive socket 已死，`fetch` 抛 `ECONNRESET`/`UND_ERR_SOCKET` 等，
-  走 `isConnectionFailure` 重试。
-- **(b) 池里的活 socket 递回旧实例的 200 → `identity`**：socket 还活着但连着**旧 backend**，它应答的 `/health`
-  instanceId 是旧的，磁盘上的 `runtime-control.json` 已被新实例改写。实证收据：
-  `{"at":"2026-10-27T02:09:24.863Z","ok":false,"reason":"identity"}`，同一秒新 backend 已 `ready` 而旧实例
-  0.8s 后才退出。**该次具体卡在哪个比对项仍未定论**——当时的收据没有粒度，下次复现看 `detail`。
-- **实测推翻**：`connection: 'close'` **不能**关掉 undici 的连接复用（Node 24 实测同端口两连击仍复用），
-  不要再用这个头做防复用手段。控制面传送层改为 `httpFetch`（`node:http` + `agent: false`），
-  每次尝试独立 TCP 连接，把「旧实例回包」压缩成真时间窗竞态。
-- identity 按 `detail` 分级（稳定枚举，可进日志与收据）：不可重试 `service`/`root`（真部署不符，1 次即失败）；
-  可重试 `control`/`instance`/`source`/`token`/`post-instance`（竞态可疑，进同一 100/250/500ms 预算共 4 次）。
-  `retriable` 只作内部控制流，绝不进日志或收据。
-
-## 上游代理与独立 backend（3.14 适配）
-
-- `activation/proxy-settings.cjs` 只读用户本机全局 http.proxy/http.noProxy，环境 HTTP(S)_PROXY/no_proxy 为回落；不采用工作区覆盖。`runtime/host/proxy.cjs` 用未补丁的 ClientRequest 构造器向认证端点 `POST /_runtime/proxy` 推送 `{httpProxy,httpsProxy,noProxy}`；不改 URL-only 的 upstreamProtocol:1。
-- backend 按实例持有策略，health 声明 proxyProtocol:1/proxyReady；冷启动未同步时转发 503，不先直连。非法载荷 400 且不改变上次成功策略。代理凭据只在内存、认证回环载荷和 CONNECT 头出现，不进日志、health 或收据。
-- 首同步在 env 写入/注入前完成；remote/native 共用相同全局来源。后续配置按代际取消+串行提交收敛，POST 前失效去重键。兼容旧实例服务期间发生后台换代，必须给新实例重推代理并让既有 upstream 推送重收敛；停用后的晚到结果不得更新状态。
-- 每请求固定策略快照，HTTP/HTTPS CONNECT 与 TLS 受连接预算约束，严格校验证书；失败不回退直连。localhost、127/8、::1 强制绕过；LS 回环路径不应用上游代理。GitHub 更新复用相同纯策略与宿主取源，但仍有独立的白名单/重定向传输边界；BYOK供应商不在策略范围。
-- 验收同时看磁盘安装身份、活 sourceId/instance/PID 和真实请求的代理连接；扩展宿主和 detached backend 不可按相同可执行文件名称混为一谈，Reload/Cmd+Q 也不是 backend 重建证据。
+- `activation/proxy-settings.cjs` 只读用户本机全局 `http.proxy`/`http.noProxy`，环境变量为回落；不采用工作区
+  覆盖。`runtime/host/proxy.cjs` 用未补丁的 ClientRequest 构造器向认证端点推送策略；不改 upstream 协议。
+- backend 按实例持有代理策略，health 声明 `proxyProtocol`/`proxyReady`；冷启动未同步时转发 503，不先直连。
+  非法载荷 400 且不改变上次成功策略。代理凭据只在内存、认证回环载荷和 CONNECT 头出现，不进日志、health 或收据。
+- upstream 与 proxy 是两道独立硬门：任一侧未就绪都不能打开 native passthrough。每请求固定策略快照；失败不回退
+  直连。localhost、127/8、::1 强制绕过；BYOK 供应商不在该上游代理策略范围。

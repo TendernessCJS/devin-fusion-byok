@@ -13,19 +13,19 @@ const { translator } = require('../i18n/index.cjs');
 const { describeError, createRemoteSupport, probeRemoteSupport, isCloudRemote } = require('./remote-support.cjs');
 const { authStorePath } = require('../runtime/host/auth-store.cjs');
 const { createBackendWatchdog } = require('../runtime/host/backend-watchdog.cjs');
+const { UPSTREAM_PROTOCOL } = require('../runtime/upstream-origin.cjs');
 const { updateConfig } = require('../config/store.cjs');
 const { isHostDisabled } = require('../lifecycle/host-disabled.cjs');
 const { teardown } = require('./teardown.cjs');
 
 const { checkNativeContract } = require('./native-contract.cjs');
 
-// The backend's forward target follows the effective upstream origin, resolved
-// the same way the native config derives `codeium.apiServerUrl` (LS arg →
-// portal → default). Only the URL crosses; credentials never do. This is the
-// single writer — auth-status must not push the same value through its own path.
-// The resolution window converges late (the LS spawns ~1s after activation),
-// so triggers are generation-guarded and successful pushes are deduplicated:
-// a repeat trigger that resolves to the same (origin, source) sends no POST.
+// The backend's forward target follows the upstream origin confirmed in the
+// native auth-status store. Only the URL crosses; credentials never do. This is
+// the single writer — auth-status must not push the same value through its own
+// path. The store can still be unwritten when activation starts, so triggers
+// are generation-guarded and successful pushes are deduplicated: a repeat
+// trigger that resolves to the same (origin, source) sends no POST.
 // A commit belongs to the trigger that produced it: the generation is checked
 // again after the resolution window and once more when the turn to publish
 // arrives, and commits are serialised so an older trigger's POST can never land
@@ -37,7 +37,7 @@ function serializePush(state, task) {
   return run;
 }
 
-async function pushConfiguredUpstream({ root, vscode, log, state, signal, delays, shouldContinue = () => true, isLive = () => true }) {
+async function pushConfiguredUpstream({ root, log, state, signal, delays, shouldContinue = () => true, isLive = () => true }) {
   // A liveness check that can no longer be answered (storage gone, config
   // unreadable) is indistinguishable from a dead activation — never publish.
   const cancelled = () => {
@@ -54,22 +54,18 @@ async function pushConfiguredUpstream({ root, vscode, log, state, signal, delays
     try { if (!isLive()) reason = 'disabled'; } catch { reason = 'disabled'; }
     log('upstream-push-skipped', { reason });
   };
-  // A resolver reporting LS rows it could not adopt is observable once per
-  // trigger: the bundle/origin codes are the whole story, never the values.
-  let rejectedLogged = false;
-  const onDiag = info => {
-    if (rejectedLogged) return;
-    rejectedLogged = true;
-    log('origin-ls-rejected', { dropped: info?.dropped });
-  };
   try {
-    const effective = await resolveEffectiveOriginWhenAvailable({ vscode, signal, shouldContinue, onDiag, delays });
+    const effective = await resolveEffectiveOriginWhenAvailable({ root, signal, shouldContinue, delays });
     if (cancelled()) { skipped(); return; }
+    if (effective.source === 'unconfirmed') {
+      log('upstream-push', { ok: false, reason: 'unconfirmed', source: 'unconfirmed' });
+      return { ok: false, reason: 'unconfirmed', source: 'unconfirmed' };
+    }
     // The dedupe key lives in memory only — compared, never logged or written.
-    const key = `${state?.activationGeneration}${effective.origin ?? ''}${effective.source}`;
+    const key = JSON.stringify([state?.activationGeneration, effective.origin ?? null, effective.source]);
     return await serializePush(state, async () => {
       if (cancelled()) { skipped(); return; }
-      if (state && state.upstreamPushedKey === key) return;
+      if (state && state.upstreamPushedKey === key) return { ok: true };
       // The POST commits remote state we cannot read back: invalidate the
       // dedupe key before sending so a cancelled or failed push never leaves
       // the key claiming a state the backend may not hold.
@@ -131,11 +127,11 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
     connection: undefined, acpObserver: undefined, authStatus: undefined, authStatusUnavailable: false,
     remoteSupport: undefined, nativeContract: undefined, runtimeWaitAbort: undefined,
     upstreamPushGeneration: 0, upstreamPushAbort: undefined, upstreamPushChain: undefined,
-    upstreamPushedKey: undefined, upstreamSubscription: undefined,
+    upstreamPushedKey: undefined, upstreamLatestResult: undefined, upstreamSubscription: undefined,
     proxyPushGeneration: 0, proxyPushAbort: undefined, proxyPushChain: undefined,
     proxyLatestResult: undefined, proxyPushedKey: undefined, proxySubscription: undefined,
   };
-  let backendStatus = 'stopped', disablePromise = null, enableQueue = Promise.resolve();
+  let backendStatus = 'stopped', disablePromise = null, enableQueue = Promise.resolve(), lastRemoteRetry = -Infinity;
   const isLive = () => live(state, config);
   const isDisposed = () => state.activationDisposed;
   const isSuperseded = generation => superseded(state, config, generation);
@@ -163,6 +159,21 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
   const nativeContract = () => state.nativeContract || null;
   const publishPanel = () => { try { void Promise.resolve(onPublish?.()).catch(() => {}); } catch {} };
 
+  const triggerPush = ({ signal, immediate = false } = {}) => {
+    // A newer trigger supersedes any in-flight resolution window.
+    const pushGeneration = (state.upstreamPushGeneration = (state.upstreamPushGeneration || 0) + 1);
+    try { state.upstreamPushAbort?.abort(); } catch {}
+    const controller = new AbortController();
+    state.upstreamPushAbort = controller;
+    const composite = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    const run = pushConfiguredUpstream({ root, log, state, signal: composite,
+      delays: immediate ? [] : undefined,
+      shouldContinue: () => isLive() && state.upstreamPushGeneration === pushGeneration,
+      isLive });
+    state.upstreamLatestResult = run;
+    return run;
+  };
+
   const prepareHostSupport = () => {
     // Remote windows keep this extension UI-side while the native extension
     // lives on the remote: catalog injection is impossible there, so remote
@@ -175,7 +186,19 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
     let remoteSupport;
     try {
       remoteSupport = createRemoteSupport({ vscode, root, nativeMain, log,
-        isEnabled: () => isLive() });
+        isEnabled: () => isLive(),
+        onCurrentTunnelLost: () => {
+          if (!isLive() || isDisposed()) return;
+          const wasReady = state.connection?.remote === true;
+          state.activationGeneration++;
+          state.connection = undefined;
+          backendStatus = 'remote_support_unavailable';
+          publishPanel();
+          if (wasReady && Date.now() - lastRemoteRetry >= 30000) {
+            lastRemoteRetry = Date.now();
+            void ensureEnabled().catch(() => {});
+          }
+        } });
     } catch (error) { log('remote-support-unavailable', describeError(error)); }
     state.remoteSupport = remoteSupport;
     if (remoteWindow) { if (config().enabled !== false) void remoteSupport?.start(); }
@@ -234,9 +257,13 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
         if (waiting.signal.aborted) return;
         log('runtime-update-pending', { version: health.version });
         // Early compatibility only releases enable() when the running copy can
-        // already answer the proxy gate — a stale backend without a policy
-        // 503s every forward, so the window keeps waiting for the replacement.
-        if (health.proxyProtocol !== 1 || health.proxyReady !== true) return;
+        // already answer both bootstrap gates — a stale backend without a
+        // policy or confirmed upstream must keep waiting for the replacement.
+        // Remote windows never adopt early: only their final health proves the
+        // shared local backend was already confirmed by a local window.
+        if (!native) return;
+        if (health.proxyProtocol !== 1 || health.proxyReady !== true ||
+            health.upstreamProtocol !== UPSTREAM_PROTOCOL || health.upstreamReady !== true) return;
         backendStatus = 'running'; publishPanel();
         compatible(health);
       } });
@@ -251,7 +278,6 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
         const code = safeError(error).code;
         if (code !== 'cancelled') { backendStatus = code; publishPanel(); }
       });
-    let retriggerUpstream;
     // One convergence discipline for every sync: enqueue, then keep reading
     // the newest settled result. A superseded intermediate generation is not
     // a failure — the latest settled result is authoritative.
@@ -266,28 +292,67 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
       } while (!signal?.aborted && !isSuperseded(generation) && isLive() && selected !== state.proxyLatestResult);
       return result;
     };
+    const syncUpstream = async ({ force = false, signal = waiting.signal, immediate = false } = {}) => {
+      if (force) state.upstreamPushedKey = undefined;
+      void triggerPush({ signal, immediate });
+      let selected, result;
+      do {
+        selected = state.upstreamLatestResult;
+        result = await selected;
+      } while (!signal?.aborted && !isSuperseded(generation) && isLive() && selected !== state.upstreamLatestResult);
+      return result;
+    };
     const outcome = await Promise.race([
       upgrade.then(health => ({ health, final: true })),
       compatibleReady.then(health => ({ health, final: false })),
     ]);
     if (isSuperseded(generation)) return;
+    // Native setting changes re-converge the single upstream writer. One
+    // subscription serves every generation; the settings are only triggers.
+    if (native && !state.upstreamSubscription) {
+      state.upstreamSubscription = vscode.workspace.onDidChangeConfiguration?.(event => {
+        const sources = ['codeium.apiServerUrl', 'devin.portalUrl', 'windsurf.portalUrl', 'windsurf.serviceUrl', 'devin.environment'];
+        if (typeof event?.affectsConfiguration === 'function' && !sources.some(s => event.affectsConfiguration(s))) return;
+        if (!isLive()) return;
+        return triggerPush();
+      });
+      if (state.upstreamSubscription) subscriptions.push(state.upstreamSubscription);
+    }
+    // The upstream gate is as hard as the proxy gate: a cold or blind backend
+    // must never open native passthrough onto an unconfirmed origin, and a
+    // remote window may only use a shared backend whose local origin was
+    // already proven. Remote windows never resolve or choose an origin here.
+    if (native) {
+      const upstreamResult = await syncUpstream({ force: true });
+      if (isSuperseded(generation) || !isLive()) return;
+      if (!upstreamResult?.ok) {
+        backendStatus = 'upstream_unavailable'; publishPanel();
+        throw new RuntimeError('upstream_unavailable');
+      }
+    } else if (outcome.health?.upstreamProtocol !== UPSTREAM_PROTOCOL || outcome.health.upstreamReady !== true) {
+      backendStatus = 'upstream_unavailable'; publishPanel();
+      throw new RuntimeError('upstream_unavailable');
+    }
     if (!outcome.final) {
       // Serving on the old instance while the replacement warms up. The new
-      // backend starts proxy-cold, so its arrival must force a fresh sync even
-      // when the config bytes are identical — the in-memory dedupe key belongs
-      // to whichever instance last answered, never to the config.
+      // backend starts proxy-cold and originless, so its arrival must force a
+      // fresh upstream sync before the proxy sync; an upstream failure must
+      // never fall through to a proxy-enabled but originless runtime.
       const seenGeneration = generation;
-      upgrade.then(() => {
+      upgrade.then(async () => {
         if (waiting.signal.aborted || isSuperseded(seenGeneration) || !isLive() || config().enabled === false) return;
+        const origin = await syncUpstream({ force: true });
+        if (isSuperseded(seenGeneration) || !isLive()) return;
+        if (!origin?.ok) {
+          backendStatus = 'upstream_unavailable'; publishPanel();
+          log('upstream-push', { ok: false, reason: origin?.reason, phase: 'upgrade' });
+          return;
+        }
         return syncProxy({ force: true });
       }).then(result => {
         if (!result || isSuperseded(seenGeneration) || !isLive()) return;
         if (result.ok) {
           backendStatus = 'running'; publishPanel();
-          // The replacement owns upstream routing now; re-converge the native
-          // upstream push for this generation.
-          state.upstreamPushedKey = undefined;
-          try { Promise.resolve(retriggerUpstream?.()).catch(() => {}); } catch {}
         } else {
           backendStatus = 'proxy_unavailable'; publishPanel();
           log('proxy-push', { ok: false, reason: result.reason, phase: 'upgrade' });
@@ -366,6 +431,7 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
       state.connection = {
         get status() { return { state: 'ready', tunnels: support.status?.() || [] }; },
         dispose() {},
+        remote: true,
       };
       // No auth-status hook runs on this side, so the desktop catalog can never
       // be observed here: say so instead of polling forever.
@@ -374,32 +440,6 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
       return;
     }
     state.connection = { status: Object.freeze({ state: 'ready' }), dispose() {} };
-    // Backend is ready now: align its forward target with the effective
-    // upstream origin, and keep it aligned on later setting changes. The
-    // subscription is registered once per extension context, not per enable.
-    const triggerPush = ({ signal, immediate = false } = {}) => {
-      // A newer trigger supersedes any in-flight resolution window.
-      const pushGeneration = (state.upstreamPushGeneration = (state.upstreamPushGeneration || 0) + 1);
-      try { state.upstreamPushAbort?.abort(); } catch {}
-      const controller = new AbortController();
-      state.upstreamPushAbort = controller;
-      const composite = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-      return pushConfiguredUpstream({ root, vscode, log, state, signal: composite,
-        delays: immediate ? [] : undefined,
-        shouldContinue: () => isLive() && state.upstreamPushGeneration === pushGeneration,
-        isLive });
-    };
-    retriggerUpstream = () => { state.upstreamPushedKey = undefined; triggerPush(); };
-    void triggerPush();
-    if (!state.upstreamSubscription) {
-      state.upstreamSubscription = vscode.workspace.onDidChangeConfiguration?.(event => {
-        const sources = ['codeium.apiServerUrl', 'devin.portalUrl', 'windsurf.portalUrl', 'windsurf.serviceUrl'];
-        if (typeof event?.affectsConfiguration === 'function' && !sources.some(s => event.affectsConfiguration(s))) return;
-        if (!isLive()) return;
-        return triggerPush();
-      });
-      if (state.upstreamSubscription) subscriptions.push(state.upstreamSubscription);
-    }
     // One watchdog per generation, created only after the backend gate has
     // passed, this generation is still live, and the single writers for both
     // bootstrap pushes exist. Remote windows return above and never reach
@@ -408,12 +448,10 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
     // under its heaviest load. A restart is not adoption: the replacement is
     // proxy-cold and originless, so the recovery path re-runs both bootstrap
     // pushes through the same serialised writers before the health is
-    // accepted. Origin goes first so forwarding never opens onto the default
-    // upstream; `immediate` skips the LS-discovery backoff because a watchdog
-    // restart happens long after the host's own LS is up, and the whole
-    // recovery must fit the restart budget. `upstream_unavailable` is a local
-    // verdict consumed only by the watchdog's restart-result code — it never
-    // reaches safeError or the UI.
+    // accepted. Origin goes first so forwarding never opens before the
+    // confirmed upstream lands; `immediate` skips the auth-store confirmation
+    // backoff because the whole recovery must fit the restart budget.
+    // Recovery errors are reported by the watchdog without logging any origin.
     try { state.backendWatchdog?.stop(); } catch {}
     state.backendWatchdog = undefined;
     if (isLive()) {
@@ -423,8 +461,7 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
         if (cancelled()) throw new RuntimeError('cancelled');
         const health = await ensureBackend(options);
         if (cancelled()) throw new RuntimeError('cancelled');
-        state.upstreamPushedKey = undefined;
-        const origin = await triggerPush({ signal, immediate: true });
+        const origin = await syncUpstream({ force: true, signal, immediate: true });
         if (cancelled()) throw new RuntimeError('cancelled');
         if (!origin?.ok) throw new RuntimeError('upstream_unavailable');
         const proxy = await syncProxy({ force: true, signal });

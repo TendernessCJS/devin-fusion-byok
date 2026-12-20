@@ -453,13 +453,13 @@ test('evaluateRuntimeHealth: unreachable is WARN, never FAIL', () => {
 });
 
 test('evaluateRuntimeHealth: foreign service or root is FAIL', () => {
-  const base = { service: 'devin-fusion-byok', rootId: 'root-x', sourceId: 'src-y', proxyProtocol: 1, proxyReady: true };
+  const base = { service: 'devin-fusion-byok', rootId: 'root-x', sourceId: 'src-y', proxyProtocol: 1, proxyReady: true, upstreamProtocol: 2, upstreamReady: true };
   assert.equal(evaluateRuntimeHealth({ ...base, service: 'other' }, EXPECTED).level, 'FAIL');
   assert.equal(evaluateRuntimeHealth({ ...base, rootId: 'other' }, EXPECTED).level, 'FAIL');
 });
 
 test('evaluateRuntimeHealth: source drift is FAIL', () => {
-  const health = { service: 'devin-fusion-byok', rootId: 'root-x', sourceId: 'old', proxyProtocol: 1, proxyReady: true,
+  const health = { service: 'devin-fusion-byok', rootId: 'root-x', sourceId: 'old', proxyProtocol: 1, proxyReady: true, upstreamProtocol: 2, upstreamReady: true,
     pid: 1, instanceId: '11111111-2222-3333-4444-555555555555' };
   assert.equal(evaluateRuntimeHealth(health, EXPECTED).level, 'FAIL');
   assert.equal(evaluateRuntimeHealth({ ...health, sourceId: 'src-y' }, EXPECTED).level, 'PASS');
@@ -473,17 +473,30 @@ test('evaluateRuntimeHealth: a legacy backend without proxy fields is WARN', () 
   assert.equal(evaluateRuntimeHealth(ready, EXPECTED).level, 'WARN');
 });
 
+test('evaluateRuntimeHealth: upstream capability and readiness are explicit after proxy', () => {
+  const base = { service: 'devin-fusion-byok', rootId: 'root-x', sourceId: 'src-y',
+    proxyProtocol: 1, proxyReady: true, pid: 1, instanceId: '11111111-2222-3333-4444-555555555555',
+    runtime: { node: '24.0.0', startedAt: '2026-01-01T00:00:00Z' } };
+  assert.equal(evaluateRuntimeHealth(base, EXPECTED).level, 'WARN', 'missing upstream capability is unsupported');
+  assert.equal(evaluateRuntimeHealth({ ...base, upstreamProtocol: 1, upstreamReady: true }, EXPECTED).level, 'WARN');
+  assert.equal(evaluateRuntimeHealth({ ...base, upstreamProtocol: 2 }, EXPECTED).level, 'WARN');
+  assert.equal(evaluateRuntimeHealth({ ...base, upstreamProtocol: 2, upstreamReady: false }, EXPECTED).level, 'FAIL');
+  const pass = evaluateRuntimeHealth({ ...base, upstreamProtocol: 2, upstreamReady: true }, EXPECTED);
+  assert.equal(pass.level, 'PASS');
+  assert.match(pass.message, /proxyReady=true upstreamReady=true/);
+});
+
 test('evaluateRuntimeHealth: proxyReady false is FAIL, and a missing expected source is WARN', () => {
   const health = { service: 'devin-fusion-byok', rootId: 'root-x', sourceId: 'src-y',
     proxyProtocol: 1, proxyReady: false, runtime: { node: '24.0.0', startedAt: '2026-01-01T00:00:00Z' } };
   assert.equal(evaluateRuntimeHealth(health, EXPECTED).level, 'FAIL');
   const noSource = { ...EXPECTED, sourceId: null };
-  assert.equal(evaluateRuntimeHealth({ ...health, proxyReady: true }, noSource).level, 'WARN');
+  assert.equal(evaluateRuntimeHealth({ ...health, proxyReady: true, upstreamProtocol: 2, upstreamReady: true }, noSource).level, 'WARN');
 });
 
 test('evaluateRuntimeHealth: the pass line carries only whitelisted fields', () => {
   const health = { service: 'devin-fusion-byok', rootId: 'root-x', sourceId: 'src-y',
-    proxyProtocol: 1, proxyReady: true, pid: 4321, instanceId: '11111111-2222-3333-4444-555555555555',
+    proxyProtocol: 1, proxyReady: true, upstreamProtocol: 2, upstreamReady: true, pid: 4321, instanceId: '11111111-2222-3333-4444-555555555555',
     runtime: { node: '24.0.0', electron: null, startedAt: '2026-01-01T00:00:00Z' },
     httpProxy: 'http://secret', token: 'secret' };
   const verdict = evaluateRuntimeHealth(health, EXPECTED);
@@ -497,7 +510,7 @@ test('evaluateRuntimeHealth: the pass line carries only whitelisted fields', () 
 
 test('evaluateRuntimeHealth: hostile metadata shapes are never projected', () => {
   const health = { service: 'devin-fusion-byok', rootId: 'root-x', sourceId: 'src-y',
-    proxyProtocol: 1, proxyReady: true, pid: 'not-a-number', instanceId: '../../etc/passwd',
+    proxyProtocol: 1, proxyReady: true, upstreamProtocol: 2, upstreamReady: true, pid: 'not-a-number', instanceId: '../../etc/passwd',
     runtime: { node: 'v24\nsecret', startedAt: 'yesterday', electron: { evil: 1 } } };
   const verdict = evaluateRuntimeHealth(health, EXPECTED);
   // No trustworthy pid/instanceId — identity insufficient, never a PASS.
@@ -508,7 +521,7 @@ test('evaluateRuntimeHealth: hostile metadata shapes are never projected', () =>
 
 test('evaluateRuntimeHealth: a ready backend without process identity is WARN, not PASS', () => {
   const health = { service: 'devin-fusion-byok', rootId: 'root-x', sourceId: 'src-y',
-    proxyProtocol: 1, proxyReady: true,
+    proxyProtocol: 1, proxyReady: true, upstreamProtocol: 2, upstreamReady: true,
     runtime: { node: '24.0.0', startedAt: '2026-01-01T00:00:00Z' } };
   const verdict = evaluateRuntimeHealth(health, EXPECTED);
   assert.equal(verdict.level, 'WARN');

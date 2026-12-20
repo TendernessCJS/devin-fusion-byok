@@ -56,7 +56,7 @@ async function backendFixture(t, { natives = upstream, hold = false } = {}) {
       return realRequire(name);
     },
   }, { filename });
-  const backend = await module.exports.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root, port: 0, log: () => {} });
+  const backend = await module.exports.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root, port: 0, log: () => {} });
   const base = 'http://127.0.0.1:' + backend.port;
   t.after(async () => { for (const res of held.values()) res.end(); await backend.close(); fs.rmSync(root, { recursive: true, force: true }); });
   return { root, backend, base, forwarded, setPayload: value => { payload = value; } };
@@ -670,7 +670,7 @@ async function rawForwardFixture(t, respond) {
       return realRequire(name);
     },
   }, { filename });
-  const backend = await module.exports.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, root, port: 0, log: () => {} });
+  const backend = await module.exports.startBackend({ initialProxy: { httpProxy: '', httpsProxy: '', noProxy: [] }, initialUpstream: null, root, port: 0, log: () => {} });
   t.after(async () => {
     await backend.close();
     await new Promise(resolve => upstream.close(resolve));

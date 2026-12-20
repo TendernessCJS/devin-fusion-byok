@@ -39,7 +39,7 @@ function describeError(error) {
 const isCloudRemote = remoteName =>
   typeof remoteName === 'string' && (remoteName === 'devin-cloud' || remoteName.startsWith('devin-cloud+'));
 
-function createRemoteSupport({ vscode, root, nativeMain, isEnabled = () => true, log = () => {} }) {
+function createRemoteSupport({ vscode, root, nativeMain, isEnabled = () => true, log = () => {}, startupTimeoutMs, onCurrentTunnelLost } ) {
   let install = null, generation = 0, manager = null, cloudUnsupportedLogged = false;
   // One live install per generation: `manager` is the persistent guard, so a
   // completed install is never repeated (a second installRemoteSupport would
@@ -62,7 +62,7 @@ function createRemoteSupport({ vscode, root, nativeMain, isEnabled = () => true,
           vscode, nativeMainPath: nativeMain,
           opensshMainPath: discoverRemoteMain(vscode, 'codeium.windsurf-remote-openssh', 'extensions/windsurf-remote-openssh/dist/extension.js'),
           wslMainPath: discoverRemoteMain(vscode, 'codeium.windsurf-remote-wsl', 'extensions/windsurf-remote-wsl/dist/extension.js'),
-          root, isEnabled, log });
+          root, isEnabled, log, startupTimeoutMs, onCurrentTunnelLost });
       } catch (error) { try { log('remote-support-unavailable', describeError(error)); } catch {} return; }
       if (current !== generation) { try { installed.dispose(); } catch {} return; }
       manager = installed;

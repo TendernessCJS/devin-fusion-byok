@@ -9,7 +9,7 @@ const MAX_PROXY_BODY_BYTES = 64 * 1024;
 
 function createRuntimeControl({ identity, instanceId, controlToken, managementProtocol, nativeModelsProtocol, nativeModelsIngest, monitorProtocol,
   getActiveRequests, getDraining, setDraining, monitor, getNativeModels, getAllowedUids, getAllowedMode, ingest, close,
-  upstreamProtocol, resolveUpstream, setUpstream,
+  upstreamProtocol, getUpstreamReady, resolveUpstream, setUpstream,
   proxyProtocol = 0, getProxyReady, setProxyPolicy, runtimeInfo }) {
   const authorized = request => {
     const provided = typeof request.headers.authorization === 'string' ? request.headers.authorization : '';
@@ -22,7 +22,7 @@ function createRuntimeControl({ identity, instanceId, controlToken, managementPr
     if (request.method === 'GET' && request.url === '/health') {
       response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       response.end(JSON.stringify({ ...identity, pid: process.pid, instanceId, managementProtocol, nativeModelsProtocol,
-        nativeModelsIngest, monitorProtocol, upstreamProtocol, activeRequests: getActiveRequests(), draining: getDraining(),
+        nativeModelsIngest, monitorProtocol, upstreamProtocol, upstreamReady: getUpstreamReady?.() === true, activeRequests: getActiveRequests(), draining: getDraining(),
         proxyProtocol, proxyReady: getProxyReady?.() === true, runtime: runtimeInfo?.() }));
       return true;
     }
@@ -69,6 +69,7 @@ function createRuntimeControl({ identity, instanceId, controlToken, managementPr
       if (!authorized(request)) { response.writeHead(403); response.end(); return true; }
       collect(request, MAX_UPSTREAM_BODY_BYTES).then(body => {
         const payload = JSON.parse(body.toString('utf8'));
+        if (!Object.hasOwn(payload || {}, 'origin')) throw new Error('invalid');
         let resolved;
         try { resolved = resolveUpstream(payload?.origin); }
         catch { throw Object.assign(new TypeError('invalid_origin'), { code: 'invalid_origin' }); }

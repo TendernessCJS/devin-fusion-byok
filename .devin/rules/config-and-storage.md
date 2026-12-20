@@ -11,12 +11,14 @@ description: "改 config.json 读写、面板提交、损坏恢复或受管设�
 
 ## 写入契约（`src/config/store.cjs`）
 
-- **所有 config.json 写入必须走 `updateConfig(file, mutator)`**。禁止直接
+- **所有常规 config.json 变更必须走 `updateConfig(file, mutator)`**；唯一例外是激活时
+  `loadOrRecoverConfig` 自带同一把锁并直接调用共享 `saveDoc` 做创建/恢复。禁止直接
   `fs.writeFileSync`（`config/config.cjs` 已不再有写函数；远程模型发现在
   `src/models/discovery.cjs`，错误契约在 `src/models/discovery-error.cjs`）。
-- `updateConfig` 内部顺序：`<file>.lock` 排他锁（`wx`+fsync，含 `{pid,time}`）→ 读最新文档 →
-  mutator → `doc.configRevision = revision + 1` → tmp+fsync 写新文档 → 旧字节完整写
-  `<file>.bak`（tmp+fsync+rename）→ rename → 目录 fsync（失败忽略）→ 释放锁。
+- `updateConfig` 内部顺序：`<file>.lock` 排他锁（`wx`+fsync，含 `{pid,time}`）→ 读最新文档（只有
+  `ENOENT` 视为空；损坏不再在写路径兜底）→ mutator → `doc.configRevision = revision + 1` → 共享
+  `saveDoc`：先写主文档临时文件并按需原子写损坏归档，再把**读取时的旧字节**完整写 `<file>.bak`
+  （tmp+fsync+rename），最后 rename 主文档 → 目录 fsync（失败忽略）→ 释放锁。`fromEmpty` 已移除。
 - mutator 返回 `false` 表示无变化：不写文件、不推进 revision、`changed:false`。
 - 锁竞争：`Atomics.wait` 同步退避 5–20ms，默认 `timeoutMs` 3000，超时抛 `config_busy`。
   陈旧锁（pid 已死 / 锁龄 >30s）每次调用最多抢一次，且只在内容未变时才 unlink。
@@ -32,7 +34,7 @@ description: "改 config.json 读写、面板提交、损坏恢复或受管设�
 - 它是提交门控与观测标记，不是乐观锁：`updateConfig` 不校验提交时 revision 是否等于读取时
   （互斥靠锁，不靠 CAS）。
 - **它不是跨恢复单调的计数器**：从 `.bak` 恢复后按加性语义从 1 重新开始——恢复路径必须把
-  `.bak` 里自带的 `configRevision` 剔除（extension.cjs 用解构剔除），不得用它判断「数据新旧」。
+  `.bak` 里自带的 `configRevision` 覆盖回 1，不得用它判断「数据新旧」。
 
 ## 合并语义（`applyKeyDelta`）
 
@@ -43,11 +45,16 @@ description: "改 config.json 读写、面板提交、损坏恢复或受管设�
 
 ## 损坏恢复顺序
 
-1. `extension.cjs` 激活时 `readDoc` 抛 `config_corrupt` → `recoverFromBackup`：`.bak` 可解析则
-   把坏文件改名 `config.json.corrupt-<时间戳>` 留证，`fromEmpty:true` 重建并警告用户。
-2. `.bak` 不存在或同样损坏 → `archiveCorrupt` 归档坏文件后 `fromEmpty:true` 写
-   `defaultConfig()` 并告警。两条恢复路径**都会**把损坏文件归档为 `config.json.corrupt-<时间戳>`。
-3. 非 `config_corrupt` 异常照旧上抛，不做兜底。
+`extension.cjs` 激活只走锁内 `loadOrRecoverConfig(configFile, defaultConfig)`，返回 `kind` 为
+`existing`/`created`/`backup`/`reset`；不再有未加锁的恢复导出或 `fromEmpty` 写路径。
+
+1. 主配置缺失：在同一锁内写默认配置，`configRevision:1`，`kind:'created'`。
+2. 主配置可解析：直接 `kind:'existing'`；非 `config_corrupt` 的读取/解析异常照旧上抛，不做兜底。
+3. 主配置损坏：先尝试解析 `.bak`；可用则用备份内容（revision 覆盖回 1，`kind:'backup'`），不存在或同样
+   损坏则用默认配置（`kind:'reset'`）。原始坏字节先以 tmp+fsync+rename 原子复制到
+   `config.json.corrupt-<时间戳>-<随机后缀>` 留证，再最后原子提交新主配置。恢复不调用普通备份参数，
+   因此失败提交不会用损坏字节覆盖既有 `.bak`；主/备份 rename 失败也必须保留原文件、清孤儿临时文件并释放锁。
+4. `backup`/`reset` 都保留原有用户警告与恢复日志；之后的正常 `updateConfig` 才重新维护 `.bak`。
 
 ## 已知残余限制（不要在补丁里「顺手修」）
 

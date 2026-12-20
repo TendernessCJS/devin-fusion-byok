@@ -3,7 +3,7 @@ const vscode = require('vscode');
 const fs = require('node:fs');
 const path = require('node:path');
 const { defaultConfig, readConfig, admitStorage } = require('./config/config.cjs');
-const { readDoc, updateConfig, archiveCorrupt, recoverFromBackup } = require('./config/store.cjs');
+const { loadOrRecoverConfig } = require('./config/store.cjs');
 const { safeCatalog } = require('./catalog.cjs');
 const { safeError } = require('./activation/errors.cjs');
 const { createCatalogSync } = require('./activation/catalog-sync.cjs');
@@ -46,23 +46,13 @@ async function activate(context) {
   const build = publishHostBuild({ root, extensionPath: context.extensionPath, version: context.extension?.packageJSON?.version, activatedAt });
   log('host-build', build ? { id: build.id.slice(0, 12), files: build.files, version: build.version,
     pid: build.pid, instanceId: build.instanceId, activatedAt: build.activatedAt, recordFile: build.recordFile, kind: build.kind } : { unavailable: true });
-  if (!fs.existsSync(configFile)) updateConfig(configFile, doc => Object.keys(doc).length ? false : Object.assign(doc, defaultConfig()));
-  try {
-    readDoc(configFile);
-  } catch (error) {
-    if (error?.code !== 'config_corrupt') throw error;
-    const recovered = recoverFromBackup(configFile);
-    if (recovered) {
-      const { configRevision: _ignored, ...rest } = recovered.doc;
-      const result = updateConfig(configFile, doc => Object.assign(doc, rest), { fromEmpty: true });
-      log('config-recovered-from-backup', { revision: result.revision });
-      vscode.window.showWarningMessage(i18n.t('notify.configRecovered'));
-    } else {
-      archiveCorrupt(configFile);
-      updateConfig(configFile, doc => Object.assign(doc, defaultConfig()), { fromEmpty: true });
-      log('config-reset-corrupt');
-      vscode.window.showErrorMessage(i18n.t('notify.configReset'));
-    }
+  const loaded = loadOrRecoverConfig(configFile, defaultConfig);
+  if (loaded.kind === 'backup') {
+    log('config-recovered-from-backup', { revision: loaded.revision });
+    vscode.window.showWarningMessage(i18n.t('notify.configRecovered'));
+  } else if (loaded.kind === 'reset') {
+    log('config-reset-corrupt');
+    vscode.window.showErrorMessage(i18n.t('notify.configReset'));
   }
   const config = () => readConfig(configFile);
   const nativeMain = (() => {

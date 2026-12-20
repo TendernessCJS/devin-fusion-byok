@@ -14,7 +14,7 @@ const { createRuntimeControl } = require('./backend-control.cjs');
 const { loadNativeCache, saveNativeCache } = require('./native-cache.cjs');
 const { mergeNativeEntry, normalizeNativeEntry, normalizeAllowedUids } = require('../models/native-entry.cjs');
 const { PORT } = require('./port.cjs');
-const { DEFAULT_UPSTREAM, resolveUpstreamOrigin } = require('./upstream-origin.cjs');
+const { DEFAULT_UPSTREAM, UPSTREAM_PROTOCOL, resolveUpstreamOrigin } = require('./upstream-origin.cjs');
 const { VERSION, MANAGEMENT_PROTOCOL, controlFile } = require('./contract.cjs');
 const { runtimeIdentity } = require('./source-identity.cjs');
 const { compileProxyPolicy } = require('../network/proxy-policy.cjs');
@@ -45,7 +45,7 @@ const DRAIN_TIMEOUT_MS = 5000;
 const SOCKET_CLOSE_TIMEOUT_MS = 1000;
 
 async function startBackend({ root, port = PORT, log: writeLog = () => {}, drainTimeoutMs = DRAIN_TIMEOUT_MS,
-  socketCloseTimeoutMs = SOCKET_CLOSE_TIMEOUT_MS, initialProxy }) {
+  socketCloseTimeoutMs = SOCKET_CLOSE_TIMEOUT_MS, initialProxy, initialUpstream }) {
   const identity = runtimeIdentity(root);
   const startedAt = new Date().toISOString();
   // Production launches leave initialProxy undefined: the policy is pushed over
@@ -60,7 +60,7 @@ async function startBackend({ root, port = PORT, log: writeLog = () => {}, drain
   const controlToken = crypto.randomBytes(32).toString('hex');
   // Per runtime, not module-scoped: two backends in one process (tests, a dev
   // instance) must not share a pushed origin.
-  let upstreamOrigin = DEFAULT_UPSTREAM;
+  let upstreamOrigin = initialUpstream === undefined ? null : (resolveUpstreamOrigin(initialUpstream) ?? DEFAULT_UPSTREAM);
   let monitor;
   try {
     const { createMonitor } = require('../monitor/store.cjs');
@@ -305,7 +305,8 @@ async function startBackend({ root, port = PORT, log: writeLog = () => {}, drain
     getActiveRequests: () => activeRequests, getDraining: () => draining, setDraining: value => { draining = value; },
     monitor, getNativeModels: () => [...observedNatives.values()], getAllowedUids: () => [...allowedUids].sort(), getAllowedMode: () => allowedMode,
     ingest, close,
-    upstreamProtocol: 1,
+    upstreamProtocol: UPSTREAM_PROTOCOL,
+    getUpstreamReady: () => upstreamOrigin !== null,
     proxyProtocol: 1,
     getProxyReady: () => proxyPolicy !== null,
     setProxyPolicy: policy => { proxyPolicy = policy; log('proxy-policy', { ready: policy !== null }); },
@@ -323,7 +324,7 @@ async function startBackend({ root, port = PORT, log: writeLog = () => {}, drain
   const handle = async (request, response) => {
     const incoming = new URL(request.url, 'https://server.codeium.com');
     const rpc = incoming.pathname;
-    const target = new URL(upstreamOrigin + rpc + incoming.search);
+    const origin = upstreamOrigin;
     // Forwarded traffic shares the process log; the client port lets each event
     // be traced back to the connecting process afterwards (lsof -i TCP:<port>).
     // `native-chat` is exempt: its envelope is pinned to rpc/status/durationMs.
@@ -335,7 +336,8 @@ async function startBackend({ root, port = PORT, log: writeLog = () => {}, drain
     const policy = proxyPolicy;
     const upstreamForward = body => {
       if (!policy) { response.writeHead(503, { 'content-type': 'application/json' }); response.end('{"error":"proxy_unavailable"}'); return; }
-      forward(request, response, target, { body, rpc, getCatalog, log: forwardLog, onFusionStatus, onNativeModels, onAllowedUids: onObservedAllowedUids, onEmitted, proxy: policy });
+      if (!origin) { response.writeHead(503, { 'content-type': 'application/json' }); response.end('{"error":"upstream_unavailable"}'); return; }
+      forward(request, response, new URL(origin + rpc + incoming.search), { body, rpc, getCatalog, log: forwardLog, onFusionStatus, onNativeModels, onAllowedUids: onObservedAllowedUids, onEmitted, proxy: policy });
     };
     if (request.method !== 'POST' || ![API_PREFIX + 'AssignModel', API_PREFIX + 'GetChatMessage'].includes(rpc)) {
       upstreamForward(); return;

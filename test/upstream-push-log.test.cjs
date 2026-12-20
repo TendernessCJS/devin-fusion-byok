@@ -1,7 +1,7 @@
 'use strict';
 
-// The backend's forward target follows the native `codeium.apiServerUrl`, pushed
-// by enable.cjs through POST /_runtime/upstream. Both outcomes must be
+// The backend's forward target follows the confirmed native auth-status origin,
+// pushed by enable.cjs through POST /_runtime/upstream. Both outcomes must be
 // observable in the log — a silent success made "did the push happen?"
 // unanswerable — and the log must never carry the configured host.
 
@@ -69,7 +69,7 @@ function fixture(t, options = {}) {
     markUnsupported: () => {}, start: () => {}, stop: () => {},
   };
 
-  const effective = { current: options.effective || { origin: null, source: 'default' } };
+  const effective = { current: options.effective || { origin: null, source: 'auth-status' } };
   const loader = createSandboxLoader({ filename, overrides: {
     '../runtime/host/upstream.cjs': { pushUpstream: async ({ root: pushedRoot, origin, source, signal }) => {
       pushes.push({ root: pushedRoot, origin, source });
@@ -78,14 +78,16 @@ function fixture(t, options = {}) {
       return options.result || { ok: true, custom: origin != null };
     } },
     './effective-origin.cjs': { resolveEffectiveOriginWhenAvailable: options.deferResolve
-      ? args => new Promise((resolve, reject) => { resolvers.push({ args, resolve, reject }); })
+      ? args => new Promise((resolve, reject) => {
+          const record = { args, resolve, reject };
+          args.signal?.addEventListener('abort', () => reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' })), { once: true });
+          resolvers.push(record);
+        })
       : async () => effective.current },
     '../runtime/host/proxy.cjs': { pushProxy: async () => ({ ok: true, ready: true }) },
     '../runtime/host/acp-observer.cjs': { installAcpObserver: () => ({ dispose() {} }) },
-    './backend-handshake.cjs': { ensureBackend: ({ onCompatibleRuntime }) => {
-      onCompatibleRuntime?.({ version: 'test' });
-      return Promise.resolve();
-    } },
+    './backend-handshake.cjs': { ensureBackend: () =>
+      Promise.resolve({ version: 'test', proxyProtocol: 1, proxyReady: true, upstreamProtocol: 2, upstreamReady: true }) },
   } });
   const session = loader.module.exports.createRuntimeSession({
     root, extensionPath, subscriptions: context.subscriptions, config, configFile, vscode, context,
@@ -108,36 +110,44 @@ function fixture(t, options = {}) {
     pushLogs: () => logs.filter(entry => entry.event === 'upstream-push') };
 }
 
-test('the effective LS-arg origin is pushed while a hand-written apiServerUrl is ignored', async t => {
-  const f = fixture(t, { apiServerUrl: 'https://ignored.example.com', effective: { origin: 'https://custom.example.com/api', source: 'ls-arg' } });
+test('the confirmed auth-status origin is pushed while a hand-written apiServerUrl is ignored', async t => {
+  const f = fixture(t, { apiServerUrl: 'https://ignored.example.com', effective: { origin: 'https://custom.example.com/api', source: 'auth-status' } });
   await f.session.ensureEnabled();
   await f.settle();
-  assert.deepEqual(f.pushes, [{ root: f.root, origin: 'https://custom.example.com/api', source: 'ls-arg' }]);
+  assert.deepEqual(f.pushes, [{ root: f.root, origin: 'https://custom.example.com/api', source: 'auth-status' }]);
   // deepEqual on the whole payload also pins "no host, no origin, no token".
-  assert.deepEqual(f.pushLogs(), [{ event: 'upstream-push', data: { ok: true, custom: true, source: 'ls-arg' } }]);
+  assert.deepEqual(f.pushLogs(), [{ event: 'upstream-push', data: { ok: true, custom: true, source: 'auth-status' } }]);
 });
 
-test('an unset apiServerUrl pushes null (backend keeps its default upstream)', async t => {
+test('a confirmed default upstream pushes null as an explicit SaaS commit', async t => {
   const f = fixture(t, {});
   await f.session.ensureEnabled();
   await f.settle();
   assert.equal(f.pushes.length, 1);
   assert.equal(f.pushes[0].origin, null);
-  assert.deepEqual(f.pushLogs(), [{ event: 'upstream-push', data: { ok: true, custom: false, source: 'default' } }]);
+  assert.deepEqual(f.pushLogs(), [{ event: 'upstream-push', data: { ok: true, custom: false, source: 'auth-status' } }]);
 });
 
-test('a skipped push is logged with its reason', async t => {
-  const f = fixture(t, { effective: { origin: 'https://custom.example.com', source: 'portal' }, result: { ok: false, reason: 'unsupported' } });
-  await f.session.ensureEnabled();
+test('an unconfirmed resolution is logged and never reaches the backend', async t => {
+  const f = fixture(t, { effective: { source: 'unconfirmed' } });
+  await assert.rejects(f.session.ensureEnabled(), error => error?.code === 'upstream_unavailable');
   await f.settle();
-  assert.deepEqual(f.pushLogs(), [{ event: 'upstream-push', data: { ok: false, reason: 'unsupported', source: 'portal' } }]);
+  assert.equal(f.pushes.length, 0);
+  assert.deepEqual(f.pushLogs(), [{ event: 'upstream-push', data: { ok: false, reason: 'unconfirmed', source: 'unconfirmed' } }]);
+});
+
+test('a failed push is logged with its reason before activation rejects', async t => {
+  const f = fixture(t, { effective: { origin: 'https://custom.example.com', source: 'auth-status' }, result: { ok: false, reason: 'unsupported' } });
+  await assert.rejects(f.session.ensureEnabled(), error => error?.code === 'upstream_unavailable');
+  await f.settle();
+  assert.deepEqual(f.pushLogs(), [{ event: 'upstream-push', data: { ok: false, reason: 'unsupported', source: 'auth-status' } }]);
 });
 
 test('a failed push logs its detail enum when the backend reports one', async t => {
-  const f = fixture(t, { effective: { origin: 'https://custom.example.com', source: 'ls-arg' }, result: { ok: false, reason: 'identity', detail: 'source' } });
-  await f.session.ensureEnabled();
+  const f = fixture(t, { effective: { origin: 'https://custom.example.com', source: 'auth-status' }, result: { ok: false, reason: 'identity', detail: 'source' } });
+  await assert.rejects(f.session.ensureEnabled(), error => error?.code === 'upstream_unavailable');
   await f.settle();
-  assert.deepEqual(f.pushLogs(), [{ event: 'upstream-push', data: { ok: false, reason: 'identity', detail: 'source', source: 'ls-arg' } }]);
+  assert.deepEqual(f.pushLogs(), [{ event: 'upstream-push', data: { ok: false, reason: 'identity', detail: 'source', source: 'auth-status' } }]);
 });
 
 test('a later configuration change re-pushes the re-resolved effective origin', async t => {
@@ -146,7 +156,7 @@ test('a later configuration change re-pushes the re-resolved effective origin', 
   await f.settle();
   assert.equal(f.pushes.length, 1);
   assert.equal(f.handlers.length, 2); // upstream handler + proxy handler
-  f.effective.current = { origin: 'https://custom.example.com', source: 'portal' };
+  f.effective.current = { origin: 'https://custom.example.com', source: 'auth-status' };
   await f.fire({ affectsConfiguration: section => section === 'codeium.apiServerUrl' });
   await f.settle();
   assert.deepEqual(f.pushes.map(entry => entry.origin), [null, 'https://custom.example.com']);
@@ -157,7 +167,7 @@ test('a later configuration change re-pushes the re-resolved effective origin', 
 });
 
 test('a repeated trigger resolving to the same origin sends no second POST', async t => {
-  const f = fixture(t, { effective: { origin: 'https://custom.example.com', source: 'ls-arg' } });
+  const f = fixture(t, { effective: { origin: 'https://custom.example.com', source: 'auth-status' } });
   await f.session.ensureEnabled();
   await f.settle();
   assert.equal(f.pushes.length, 1);
@@ -165,7 +175,7 @@ test('a repeated trigger resolving to the same origin sends no second POST', asy
   await f.settle();
   assert.equal(f.pushes.length, 1, 'the same (origin, source) is deduplicated — no POST, no log');
   assert.equal(f.pushLogs().length, 1);
-  f.effective.current = { origin: 'https://other.example.com', source: 'ls-arg' };
+  f.effective.current = { origin: 'https://other.example.com', source: 'auth-status' };
   await f.fire({ affectsConfiguration: section => section === 'windsurf.portalUrl' });
   await f.settle();
   assert.equal(f.pushes.length, 2, 'a changed origin always pushes');
@@ -177,38 +187,55 @@ async function until(fn, label) {
   throw new Error('timed out waiting for ' + label);
 }
 
-test('a superseded resolution publishes nothing and the newer target wins', async t => {
+test('cold activation waits for the upstream resolution before any push', async t => {
   const f = fixture(t, { deferResolve: true });
   const enabling = f.session.ensureEnabled();
-  await until(() => f.resolvers.length === 1, 'first resolver');
-  await enabling;
-  assert.equal(f.handlers.length, 2); // upstream handler + proxy handler
-  // The handler resolves with the push itself; resolver B is still pending, so
-  // this must not be awaited before the deferred is released.
-  void f.fire({ affectsConfiguration: name => name === 'devin.portalUrl' });
-  await until(() => f.resolvers.length === 2, 'second resolver');
-  f.resolvers[1].resolve({ origin: 'https://new.example.com', source: 'portal' });
-  await until(() => f.pushes.length === 1, 'push from the newer resolver');
-  assert.deepEqual(f.pushes.map(entry => entry.origin), ['https://new.example.com']);
-  f.resolvers[0].resolve({ origin: 'https://old.example.com', source: 'ls-arg' });
+  await until(() => f.resolvers.length === 1, 'pending cold resolver');
+  let settled = false;
+  void enabling.then(() => { settled = true; }, () => { settled = true; });
   await f.settle();
-  assert.equal(f.pushes.length, 1, 'the superseded generation must not publish');
-  assert.deepEqual([f.pushes.at(-1).origin, f.pushes.at(-1).source], ['https://new.example.com', 'portal'],
-    'the dedupe key belongs to the newer generation');
-  // Exactly one skip record marks the cancelled resolution — the only push
-  // event is the one that actually POSTed.
-  assert.deepEqual(f.logs.filter(e => e.event === 'upstream-push-skipped').map(e => e.data.reason), ['superseded']);
-  assert.equal(f.pushLogs().length, 1, 'the cancelled resolution logged no push');
+  assert.equal(settled, false, 'enable does not fall through while the origin is unconfirmed');
+  assert.equal(f.pushes.length, 0);
+  f.resolvers[0].resolve({ origin: null, source: 'auth-status' });
+  await enabling;
+  await until(() => f.pushes.length === 1, 'cold push after release');
+  assert.equal(f.pushes[0].origin, null);
 });
 
-test('a resolution completing after disable pushes nothing', async t => {
+test('a superseded hot resolution publishes nothing and the newer target wins', async t => {
+  const f = fixture(t, { deferResolve: true });
+  const enabling = f.session.ensureEnabled();
+  await until(() => f.resolvers.length === 1, 'initial resolver');
+  f.resolvers[0].resolve({ origin: 'https://initial.example.com', source: 'auth-status' });
+  await enabling;
+  await until(() => f.pushes.length === 1, 'initial successful activation push');
+  assert.equal(f.handlers.length, 2); // upstream handler + proxy handler
+  // Hot triggers race without awaiting the first one: the second trigger must
+  // abort the first resolution before either can reach the serialised POST.
+  void f.fire({ affectsConfiguration: name => name === 'devin.portalUrl' });
+  await until(() => f.resolvers.length === 2, 'second resolver');
+  void f.fire({ affectsConfiguration: name => name === 'devin.portalUrl' });
+  await until(() => f.resolvers.length === 3, 'third resolver');
+  assert.equal(f.resolvers[1].args.signal.aborted, true, 'the superseded resolver receives the abort');
+  f.resolvers[2].resolve({ origin: 'https://new.example.com', source: 'auth-status' });
+  await until(() => f.pushes.length === 2, 'push from the newest resolver');
+  assert.deepEqual(f.pushes.map(entry => entry.origin), ['https://initial.example.com', 'https://new.example.com']);
+  f.resolvers[1].resolve({ origin: 'https://old.example.com', source: 'auth-status' });
+  await f.settle();
+  assert.equal(f.pushes.length, 2, 'the superseded generation must not publish');
+  assert.deepEqual(f.logs.filter(e => e.event === 'upstream-push-skipped').map(e => e.data.reason), ['superseded']);
+  assert.equal(f.pushLogs().length, 2, 'only the initial and newest successful pushes are logged');
+});
+
+test('disable aborts a cold resolution instead of letting it publish', async t => {
   const f = fixture(t, { deferResolve: true });
   const enabling = f.session.ensureEnabled();
   await until(() => f.resolvers.length === 1, 'pending resolver');
-  await enabling;
   fs.writeFileSync(f.configFile, JSON.stringify({ enabled: false }));
   await f.session.deactivate();
-  f.resolvers[0].resolve({ origin: 'https://stale.example.com', source: 'portal' });
+  assert.equal(f.resolvers[0].args.signal.aborted, true, 'teardown aborts the resolver signal');
+  await enabling;
+  f.resolvers[0].resolve({ origin: 'https://stale.example.com', source: 'auth-status' });
   await f.settle();
   assert.equal(f.pushes.length, 0, 'a resolver that outlives its activation publishes nothing');
   assert.deepEqual(f.logs.filter(e => e.event === 'upstream-push-skipped').map(e => e.data.reason), ['disabled']);
@@ -238,21 +265,21 @@ test('an aborted in-flight push cannot suppress the re-push of the same origin',
         })
       : { ok: true, custom: true };
   } });
-  f.effective.current = { origin: A, source: 'ls-arg' };
+  f.effective.current = { origin: A, source: 'auth-status' };
   await f.session.ensureEnabled();
-  await until(() => f.pushes.length === 1 && f.pushes.at(-1).origin === A && f.pushes.at(-1).source === 'ls-arg',
+  await until(() => f.pushes.length === 1 && f.pushes.at(-1).origin === A && f.pushes.at(-1).source === 'auth-status',
     'push A committed and its dedupe key is set');
-  f.effective.current = { origin: B, source: 'portal' };
+  f.effective.current = { origin: B, source: 'auth-status' };
   void f.fire({ affectsConfiguration: name => name === 'devin.portalUrl' });
   await until(() => f.pushes.length === 2, 'push B in flight');
-  f.effective.current = { origin: A, source: 'ls-arg' };
+  f.effective.current = { origin: A, source: 'auth-status' };
   const third = f.fire({ affectsConfiguration: name => name === 'devin.portalUrl' });
   await third;
   await f.settle();
   assert.deepEqual(f.pushes.map(entry => entry.origin), [A, B, A],
     'the re-push of A must fire after B was aborted mid-flight');
   assert.equal(backend.origin, A, 'the backend ends on the latest committed push');
-  assert.deepEqual([f.pushes.at(-1).origin, f.pushes.at(-1).source], [A, 'ls-arg']);
+  assert.deepEqual([f.pushes.at(-1).origin, f.pushes.at(-1).source], [A, 'auth-status']);
   assert.equal(f.signals[1].aborted, true, 'the in-flight B push saw the abort');
 });
 
@@ -267,23 +294,23 @@ for (const [label, failure] of [
       backend.origin = origin; // the POST landed regardless of the verdict
       return call === 2 ? failure() : { ok: true, custom: true };
     } });
-    f.effective.current = { origin: A, source: 'ls-arg' };
+    f.effective.current = { origin: A, source: 'auth-status' };
     await f.session.ensureEnabled();
-    await until(() => f.pushes.length === 1 && f.pushes.at(-1).origin === A && f.pushes.at(-1).source === 'ls-arg',
+    await until(() => f.pushes.length === 1 && f.pushes.at(-1).origin === A && f.pushes.at(-1).source === 'auth-status',
       'push A committed and its dedupe key is set');
-    f.effective.current = { origin: B, source: 'portal' };
+    f.effective.current = { origin: B, source: 'auth-status' };
     await f.fire({ affectsConfiguration: name => name === 'devin.portalUrl' });
     await f.settle();
     assert.equal(f.pushes.length, 2, 'the failed push still issued its POST');
     assert.equal(backend.origin, B, 'the backend adopted B');
-    f.effective.current = { origin: A, source: 'ls-arg' };
+    f.effective.current = { origin: A, source: 'auth-status' };
     await f.fire({ affectsConfiguration: name => name === 'devin.portalUrl' });
     await f.settle();
     assert.equal(f.pushes.length, 3, 'returning to A must re-push, not dedupe against a stale key');
     assert.equal(backend.origin, A);
-    assert.deepEqual([f.pushes.at(-1).origin, f.pushes.at(-1).source], [A, 'ls-arg']);
+    assert.deepEqual([f.pushes.at(-1).origin, f.pushes.at(-1).source], [A, 'auth-status']);
     // The failed push left the key invalidated, so B is not deduplicated either.
-    f.effective.current = { origin: B, source: 'portal' };
+    f.effective.current = { origin: B, source: 'auth-status' };
     await f.fire({ affectsConfiguration: name => name === 'devin.portalUrl' });
     await f.settle();
     assert.equal(f.pushes.length, 4, 'a failed push leaves the key invalidated — the backend state is uncertain');

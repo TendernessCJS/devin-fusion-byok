@@ -29,7 +29,7 @@ description: "改模块归属、src/runtime 分区、protocol/ 职责、根门�
   `SOURCE_FILES` 那一半（现在校验推导出的哈希集合与 `backend.cjs` 的 require 闭包双向精确相等），但路径字符串与打桩键它管不到。
 - **扩展宿主编排层在 `src/activation/`**（自 `extension.cjs` 拆出）：`errors`（RuntimeError/`safeError` + 叶子 `models/discovery-error.cjs`）、`settings`（`globalSetting`）、`backend-handshake`
   （`ensureBackend` + 局部 `pause`/`compareVersion`）、`catalog-sync`（原生目录观测/推送 factory）、`effective-origin`（解析原生派生链：
-  LS `--api_server_url` → portal → 默认，含收敛窗口）、`managed-settings`（受管设置事务的串行队列与排水）、`proxy-settings`（共享用户级代理读取）、`cli-environment`（纯 CLI 环境构造，不持有设置或收据）、`settings-owner`（env/model 事务 + 恢复，私有 gate）、`selection`（Fusion 选择/reconcile）、`enable`
+  本地原生 auth-status 确认，缺值不推，含收敛窗口）、`managed-settings`（受管设置事务的串行队列与排水）、`proxy-settings`（共享用户级代理读取）、`cli-environment`（纯 CLI 环境构造，不持有设置或收据）、`settings-owner`（env/model 事务 + 恢复，私有 gate）、`selection`（Fusion 选择/reconcile）、`enable`
   （runtime session：enable/disable/deactivate + LS 注入 + 上游推送）、`commands`（纯命令注册，disable 转发 `runtime.disable()`）、`continuation`（goal/auto-continue 安装与处置）、`panel-install`（panel host：状态栏/控制器/observer 私有）、`host-identity`（宿主构建身份）、`native-contract`（只读探针）、`liveness`（`live`/`superseded` 判据）、`remote-support`（远端窗口反向隧道与远端激活）、`cache-sync`/`config-sync`（CLI 缓存检查、配置监听/afterChange）、`teardown`。**`extension.cjs` 仍是唯一激活入口，导出面 `{ activate, deactivate }`。**
   测试直接引用 `activation/backend-handshake.cjs` 与 `activation/errors.cjs`；`package.json` 的 `main` 仍指向 `extension.cjs`。这些文件在扩展宿主运行、**不能进 backend 的 require 闭包**（否则宿主代码被算进重启哈希）。
   拆分后的硬约束：**没有共享可变容器**——服务状态私有于各 factory、按激活实例成套装配、跨服务只走命名接口（`shared`/`stores` 标识符被架构守卫直接禁止）；

@@ -10,6 +10,7 @@ const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const http = require('node:http');
 const { PROBE_VERSION, ARTIFACT_KEYS, findAppRoot } = require('../src/activation/native-contract.cjs');
+const { UPSTREAM_PROTOCOL } = require('../src/runtime/upstream-origin.cjs');
 
 const DEFAULT_EXT = '/Applications/Devin.app/Contents/Resources/app/extensions/windsurf';
 const DEFAULT_STORAGE = path.join(os.homedir(), 'Library/Application Support/Devin/User/globalStorage/local.devin-fusion-byok');
@@ -345,10 +346,16 @@ function evaluateRuntimeHealth(health, expected) {
     return { level: 'WARN', message: 'live backend proxy 状态字段未知(unknown)', data };
   if (health.proxyReady !== true)
     return { level: 'FAIL', message: 'live backend 代理策略尚未同步(proxyReady=false)', data };
+  if (health.upstreamProtocol !== UPSTREAM_PROTOCOL)
+    return { level: 'WARN', message: 'live backend 版本过旧,无 upstream 状态(unsupported)', data };
+  if (typeof health.upstreamReady !== 'boolean')
+    return { level: 'WARN', message: 'live backend upstream 状态字段未知(unknown)', data };
+  if (health.upstreamReady !== true)
+    return { level: 'FAIL', message: 'live backend 原生 upstream 尚未确认(upstreamReady=false)', data };
   if (data.pid === undefined || data.instanceId === undefined)
     return { level: 'WARN', message: 'live backend 进程身份信息不足(unknown)', data };
   return { level: 'PASS',
-    message: `live backend ok(node=${data.node || '?'} startedAt=${data.startedAt || '?'} proxyReady=true)`, data };
+    message: `live backend ok(node=${data.node || '?'} startedAt=${data.startedAt || '?'} proxyReady=true upstreamReady=true)`, data };
 }
 
 // ---------- main ----------

@@ -6,8 +6,7 @@ const { isDeepStrictEqual } = require('node:util');
 
 const STALE_MS = 30000;
 
-function readDoc(file) {
-  const text = fs.readFileSync(file, 'utf8');
+function parseDoc(text) {
   let doc;
   try { doc = JSON.parse(text); }
   catch {
@@ -22,6 +21,8 @@ function readDoc(file) {
   }
   return { doc, revision: Number.isSafeInteger(doc?.configRevision) ? doc.configRevision : 0 };
 }
+
+function readDoc(file) { return parseDoc(fs.readFileSync(file, 'utf8')); }
 
 function lockInfo(file) {
   try { return fs.readFileSync(file + '.lock', 'utf8'); } catch { return null; }
@@ -88,55 +89,91 @@ function release(file, payload) {
 
 function writeTmp(target, bytes) {
   const tmp = target + '.' + crypto.randomBytes(8).toString('hex');
+  let created = false;
   try {
     const fd = fs.openSync(tmp, 'wx', 0o600);
+    created = true;
     try {
       fs.writeSync(fd, bytes);
       fs.fsyncSync(fd);
     } finally { try { fs.closeSync(fd); } catch {} }
     return tmp;
   } catch (error) {
-    try { fs.unlinkSync(tmp); } catch {}
+    if (created) { try { fs.unlinkSync(tmp); } catch {} }
     throw error;
   }
 }
 
-function updateConfig(file, mutator, { timeoutMs = 3000, fromEmpty = false } = {}) {
-  const payload = acquire(file, timeoutMs);
+function saveDoc(file, doc, { oldBytes = null, archive = null } = {}) {
   const temps = [];
+  const replace = (target, bytes) => {
+    const tmp = writeTmp(target, bytes);
+    temps.push(tmp);
+    fs.renameSync(tmp, target);
+    temps.pop();
+  };
+  try {
+    const tmp = writeTmp(file, JSON.stringify(doc, null, 2));
+    temps.push(tmp);
+    if (archive) replace(archive.path, archive.bytes);
+    if (oldBytes !== null) replace(file + '.bak', oldBytes);
+    fs.renameSync(tmp, file);
+    temps.pop();
+    try {
+      const dirFd = fs.openSync(path.dirname(file), 'r');
+      try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+    } catch {}
+  } catch (error) {
+    for (const tmp of temps.splice(0)) { try { fs.unlinkSync(tmp); } catch {} }
+    const wrapped = new Error('Config write failed');
+    wrapped.code = 'config_write_failed';
+    wrapped.cause = error;
+    throw wrapped;
+  }
+}
+
+function updateConfig(file, mutator, { timeoutMs = 3000 } = {}) {
+  const payload = acquire(file, timeoutMs);
   try {
     let doc, revision = 0, oldBytes = null;
     try {
       oldBytes = fs.readFileSync(file);
-      ({ doc, revision } = readDoc(file));
+      ({ doc, revision } = parseDoc(oldBytes.toString('utf8')));
     } catch (error) {
       if (error.code === 'ENOENT') doc = {};
-      else if (error.code === 'config_corrupt' && fromEmpty) { doc = {}; oldBytes = null; }
       else throw error;
     }
     if (mutator(doc) === false) return { doc, revision, changed: false };
     doc.configRevision = revision + 1;
-    try {
-      temps.push(writeTmp(file, JSON.stringify(doc, null, 2)));
-      if (oldBytes !== null) {
-        temps.push(writeTmp(file + '.bak', oldBytes));
-        fs.renameSync(temps.pop(), file + '.bak');
-      }
-      fs.renameSync(temps.pop(), file);
-      try {
-        const dirFd = fs.openSync(path.dirname(file), 'r');
-        try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
-      } catch {}
-    } catch (error) {
-      for (const tmp of temps.splice(0)) { try { fs.unlinkSync(tmp); } catch {} }
-      const wrapped = new Error('Config write failed');
-      wrapped.code = 'config_write_failed';
-      wrapped.cause = error;
-      throw wrapped;
-    }
+    saveDoc(file, doc, { oldBytes });
     return { doc, revision: doc.configRevision, changed: true };
   } finally {
     release(file, payload);
+  }
+}
+
+function loadOrRecoverConfig(file, defaults, { timeoutMs = 3000 } = {}) {
+  const lock = acquire(file, timeoutMs);
+  try {
+    let bytes;
+    try { bytes = fs.readFileSync(file); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      const doc = { ...defaults(), configRevision: 1 };
+      saveDoc(file, doc);
+      return { kind: 'created', doc, revision: 1 };
+    }
+    try { return { kind: 'existing', ...parseDoc(bytes.toString('utf8')) }; }
+    catch (error) { if (error.code !== 'config_corrupt') throw error; }
+    let backup;
+    try { backup = readDoc(file + '.bak').doc; }
+    catch (error) { if (error.code !== 'ENOENT' && error.code !== 'config_corrupt') throw error; }
+    const doc = { ...(backup || defaults()), configRevision: 1 };
+    const archive = { path: file + '.corrupt-' + new Date().toISOString().replace(/:/g, '') + '-' + crypto.randomBytes(4).toString('hex'), bytes };
+    saveDoc(file, doc, { archive });
+    return { kind: backup ? 'backup' : 'reset', doc, revision: 1 };
+  } finally {
+    release(file, lock);
   }
 }
 
@@ -156,16 +193,4 @@ function applyKeyDelta(doc, next, baseline) {
   return changed;
 }
 
-function archiveCorrupt(file) {
-  try { fs.renameSync(file, file + '.corrupt-' + new Date().toISOString().replace(/:/g, '')); } catch {}
-}
-
-function recoverFromBackup(file) {
-  let doc;
-  try { doc = JSON.parse(fs.readFileSync(file + '.bak', 'utf8')); } catch { return null; }
-  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return null;
-  archiveCorrupt(file);
-  return { doc };
-}
-
-module.exports = { readDoc, updateConfig, applyKeyDelta, archiveCorrupt, recoverFromBackup };
+module.exports = { readDoc, updateConfig, applyKeyDelta, loadOrRecoverConfig };

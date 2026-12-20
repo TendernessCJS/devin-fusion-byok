@@ -64,7 +64,7 @@ npm run verify -- --with-tests --require-live=byok --since='2026-12-11T13:09:00Z
 
 ### installed 与 live-backend 的区分
 
-`installed` 比较磁盘上的已安装副本与当前源码身份；`live-backend` 独立读取回环 `/health`，将活进程 `sourceId` 与已安装副本的新鲜源码身份比较，并报告受限的 PID、instanceId、Node/Electron 版本、启动时间。**磁盘一致不等于进程已加载新代码。** `proxyReady=false` 是 FAIL；旧 backend 无能力字段、不可达或无法计算安装身份是 WARN/unknown，不是通过。探测仅有界只读，不重启进程、不更改控制面。
+`installed` 比较磁盘上的已安装副本与当前源码身份；`live-backend` 独立读取回环 `/health`，将活进程 `sourceId` 与已安装副本的新鲜源码身份比较，并报告受限的 PID、instanceId、Node/Electron 版本、启动时间。**磁盘一致不等于进程已加载新代码。** `proxyReady=false` 或 `upstreamReady=false` 是 FAIL；旧 backend 无相应能力字段、不可达或无法计算安装身份是 WARN/unknown，不是通过。探测仅有界只读，不重启进程、不更改控制面。
 
 ### 夹具与版本的绑定关系
 
@@ -72,7 +72,7 @@ npm run verify -- --with-tests --require-live=byok --since='2026-12-11T13:09:00Z
 
 ## 未验证
 
-- 企业部署 origin：静态检查发现桌面诊断的 `deployment_default` 不能代表扩展宿主；远端原生宿主有独立的会话取源，本地另有持久化路径。没有可验证的独立部署信号时，不能据此把未知流量转发到 SaaS。旧 LS 取源及相关门控仍待替换。
+- 真实企业部署的出口、账号/租户切换与远端归属仍未验收。源码已移除旧 LS 取源，改用本地原生 `windsurfAuthStatus.apiServerUrl`；冷启动未确认时不转发。远端只复用已就绪的共享 backend，这不证明远端原生会话与本地账号或部署相同。
 - 真实 Fusion Lead/Sidekick 端到端会话：BYOK 完成与 assignment 枚举已有实例窗口证据，但角色关联到具体 SWE 执行的证据仍未验证。
 - 远端窗口（Remote-SSH/WSL/cloud）的真实隧道、目录与推理行为。
 - `assignment_jwt` 的运行时校验。
