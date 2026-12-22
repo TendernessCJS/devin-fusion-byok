@@ -39,6 +39,20 @@
 - 聚焦 fragment 复核：按 webpack 模块边界切出 4 个完整模块（acp 注册连接器 / local-tools / spawn 链、exthost ExtHostWindsurfAcp 注册面），REA 7.1.0 全部解析成功、0 失败。三条链路结构与 3.17.20 一致：connector 仍在宿主私有 `_connectors` Map、constructor 内 `registerConnection(this)`；`agentEnv` 受信 `.get(this.id)` / 不受信 `inspect(this.id)?.globalValue`，local-tools 仍显式读 `devin-cli` globalValue；`spawnChild` 合并 `env:{...process.env, ...connectorEnv, WINDSURF_EXT_HOST_PID}`。证据 manifest 在 `/private/tmp/rea-3.17.21-impact.mGbuCV/`（临时目录，非永久留档）。
 - 运行验收：标准 `verdict ok`，窄测 164 通过 / 0 失败；backend 未随应用更新重启（昨天 12:21 的 PID 1964 仍在服务），新扩展宿主激活链路 `proxy-push`/`upstream-push`/`native-push` 正常，`acp-models` 观测 `modelSelectors=1`。观察窗内唯一失败是 deepseek 供应商 402 配额错误，与升级无关。
 
+### 3.18.2 复验（2026-12-22）
+
+| 产物 | 字节 | sha256 |
+| --- | --- | --- |
+| cli | 239,457,872 | `89f5d3a54755c4d02623efe31fe76ade1bb97827d947c9289206e52fa92c4093` |
+| desktop | 29,470,666 | `4f4ab08ae70e021548d1fedd6e52f5a379ffaa1cc148db3446bb2f33598cbeb8` |
+| acp | 7,228,377 | `33d41efa41a74229b4b13bdff61809322f6da73feb715177f9e06ab1cc10ce93` |
+| exthost | 2,788,638 | `72374d168058fc7ded7ed4b4ed8d36946342532ae208ef5929cf99232e755f66` |
+
+- 官方 changelog：Devin Local computer use（三平台）、Remote SSH Windows 主机、开机自启、`/handoff` 提议推分支、Plan 转 Cloud 等。全部 REQUIRED 标记命中，探针 `status: ok`，四产物相对 3.17.21 均有字节变化（正常版本更新形态）。
+- **webapp picker 产物漂移（本次复验的实质变化）**：`chunk-home-page-*` 的 intersection 函数仍在原 bundle（pick/mapper 锚可复用），但周边重构——catalog merge 反转为 `{...t,label:e.label,...}`（`provider` 字段消失）、optionMerge 不再包 display mapper（`modern-agent-chat`→`standard-picker` 面整体删除）、disabled 合并函数消失（fast path 改为原样透传）、misses 桶变惰性 `var`、option flattener 迁出到 `chunk-app-initial-*`。`installed-renderer.cjs` 的 `loadWebappPicker` 锚点集已按新形状重写（flattener 按旧法内联等价体，不跨 chunk 抓取）；merge 锚变异抽检证明有牙。
+- **protobuf-es 产物引入属性简写**：字段描述符出现 `{no:1,name:`metadata`,kind:`message`,T}` 形态（全 assets 100 处，仅 `T`，无 `repeated`/`opt` 简写），命中我们断言的 `GetCliTeamSettingsRequest.f1`。`native-field-contract.test.cjs` 的 `topLevelProps` 已支持简写（值=同名标识符，经既有 import/export 解析链可达引用类型）；标量若出现简写 `T` 仍 fail-loud。
+- 运行验收：静态契约/契约缓存/installed/live-backend 全 PASS；窄测 164 通过 / 0 失败 / 0 跳过，全量 `npm test` 2249 通过 / 0 失败。标准 verify verdict `warn`，唯一 WARN 是观察窗 1 条 chat-error（2026-12-22 02:43 `deepseek-flash` Responses 面 `upstream_invalid_tool`/`invalid-json`，供应商侧工具 JSON 非法，与升级无关，与 3.17.21 复验的 deepseek 错误同类先例）。
+
 ## 当前复验
 
 一条命令覆盖「静态契约 → 运行期契约缓存 → 已安装扩展身份 → 活 backend 身份/代理就绪 → 运行日志聚合」；日志读取合并保留期内的 `runtime.log` 与 `runtime.log.previous`：

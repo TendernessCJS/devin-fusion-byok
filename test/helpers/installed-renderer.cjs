@@ -79,20 +79,19 @@ const esc = name => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // option values absent from catalog.models become catalogMisses (dropped from
 // the UI), catalog models present in the options render under catalog.sorts.
 // Extracts the real intersection function; icon/image lookups are stubbed.
+// 3.18.2 split the flattener into another chunk and dropped the display and
+// disabled merge surfaces, so those equivalents are inlined in the harness.
 function loadWebappPicker(root) {
   const bundle = webappBundle(root);
   if (!bundle) throw new Error('installed Devin webapp picker bundle not found');
   const source = bundle.source;
   const pick = required(source.match(/function ([\w$]+)\(e,t=null,n=!1\)\{let r=(\w+)\(e\.options\),i=t\?new Map\(t\.models\.map\(e=>\[e\.modelUid,e\]\)\):void 0;if\(t&&n\)/), 'webapp picker intersection');
-  const flatten = required(source.match(/([\w$]+)=e=>e.flatMap\(e=>`group`in e\?e\.options:\[e\]\)/), 'option flattener');
   const mapper = required(source.match(/function ([\w$]+)\(e\)\{return\{label:e\.name,modelUid:e\.value,icon:(\w+)\(e,[\s\S]{0,160}?supportsImages:(\w+)\(e\)/), 'option mapper');
-  const merge = required(source.match(/function (\w+)\(e,t\)\{return t\?\{\.\.\.e,provider:t\.provider/), 'catalog merge');
-  const optionMerge = required(source.match(new RegExp(`function ([\\w$]+)\\(e,t\\)\\{return\\{\\.\\.\\.${esc(merge[1])}\\(${esc(mapper[1])}\\(e\\),t\\),label:t\\.label,icon:void 0,displayOption:([\\w$]+)\\(t\\.displayOption\\)\\}`)), 'catalog option merge');
-  const disabled = required(source.match(new RegExp(`function ([\\w$]+)\\(e\\)\\{return\\{\\.\\.\\.${esc(merge[1])}\\(\\{label:e\\.label,modelUid:e\\.modelUid`)), 'disabled merge');
-  const misses = required(source.match(/catalogMisses:([\w$]+)\}/), 'miss bucket');
-  const display = required(source.match(/([\w$]+)=e=>e===`modern-agent-chat`\?`standard-picker`:e/), 'display mapper');
-  const code = `var ${flatten[1]}=e=>e.flatMap(e=>'group' in e?e.options:[e]);var ${misses[1]}=[];var ${display[1]}=e=>e==='modern-agent-chat'?'standard-picker':e;`
-    + `${functionSource(source, mapper[1])};${functionSource(source, merge[1])};${functionSource(source, optionMerge[1])};${functionSource(source, disabled[1])};${functionSource(source, pick[1])};${pick[1]}`;
+  const merge = required(source.match(/function ([\w$]+)\(e,t\)\{return t\?\{\.\.\.t,label:e\.label,icon:e\.icon,displayOption:e\.displayOption/), 'catalog merge');
+  const optionMerge = required(source.match(new RegExp(`function ([\\w$]+)\\(e,t\\)\\{return\\{\\.\\.\\.${esc(merge[1])}\\(${esc(mapper[1])}\\(e\\),t\\),label:t\\.label,icon:void 0,displayOption:t\\.displayOption\\}\\}`)), 'catalog option merge');
+  const misses = required(source.match(/catalogMisses:([\w$]+)\}\}var \1/), 'miss bucket');
+  const code = `var ${pick[2]}=e=>e.flatMap(e=>'group' in e?e.options:[e]);var ${misses[1]}=[];`
+    + `${functionSource(source, mapper[1])};${functionSource(source, merge[1])};${functionSource(source, optionMerge[1])};${functionSource(source, pick[1])};${pick[1]}`;
   return vm.runInNewContext(code, { [mapper[2]]: () => null, [mapper[3]]: () => undefined });
 }
 

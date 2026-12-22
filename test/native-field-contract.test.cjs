@@ -68,6 +68,13 @@ function topLevelProps(raw, typeName, no) {
     }
     const key = raw.slice(i).match(/^([A-Za-z_$][\w$]*)\s*:/);
     if (!key) {
+      const shorthand = raw.slice(i).match(/^([A-Za-z_$][\w$]*)(?=[,}])/);
+      if (shorthand) {
+        if (props.has(shorthand[1])) throw new Error('installed schema property is not unique: ' + typeName + '.f' + no + '.' + shorthand[1]);
+        props.set(shorthand[1], shorthand[1]);
+        i += shorthand[1].length - 1;
+        continue;
+      }
       if (/[A-Za-z_$]/.test(raw[i])) throw new Error('installed schema property cannot be parsed: ' + typeName + '.f' + no + ' near ' + raw.slice(i, i + 16));
       continue;
     }
