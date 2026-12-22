@@ -1533,6 +1533,38 @@ test('a server error is logged with its code and does not settle stopped', async
   assert.equal((await f.health()).service, 'devin-fusion-byok', 'the server keeps answering');
 });
 
+test('fatalFrames projects only allowlisted relative frames, never messages or function names', () => {
+  const { fatalFrames } = actualBackend;
+  const backendPath = path.resolve(__dirname, '../src/runtime/backend.cjs');
+  const error = {
+    stack: [
+      'Error: secret-token-xyz must never propagate',
+      `    at leakSecret (${backendPath}:10:5)`,
+      '    at evilFn (/tmp/unknown/evil.cjs:1:1)',
+      '    at assert (node:internal/assert:14:3)',
+      '    at node:net:100:20',
+    ].join('\n'),
+  };
+  const frames = fatalFrames(error);
+  assert.deepEqual(frames, ['runtime/backend.cjs:10:5', 'node:internal/assert:14:3', 'node:net:100:20']);
+  const rendered = JSON.stringify(frames);
+  assert.ok(!rendered.includes('secret'), 'message text never propagates');
+  assert.ok(!rendered.includes('leakSecret'), 'function names never propagate');
+  assert.ok(!rendered.includes('evil'), 'unknown paths never propagate');
+  assert.ok(!rendered.includes(backendPath), 'absolute paths never propagate');
+  assert.deepEqual(fatalFrames(null), []);
+  assert.deepEqual(fatalFrames({}), []);
+  assert.deepEqual(fatalFrames({ stack: 42 }), []);
+  // Output is bounded at four frames even when more sanctioned frames exist.
+  const many = {
+    stack: ['Error: x',
+      ...Array.from({ length: 10 }, (_, index) => `    at f${index} (${backendPath}:${index + 1}:1)`)].join('\n'),
+  };
+  const bounded = fatalFrames(many);
+  assert.equal(bounded.length, 4);
+  assert.deepEqual(bounded, ['runtime/backend.cjs:1:1', 'runtime/backend.cjs:2:1', 'runtime/backend.cjs:3:1', 'runtime/backend.cjs:4:1']);
+});
+
 test('close logs stopping before server-closed with the draining flag set', async t => {
   const f = await fixture(t);
   await f.backend.close();

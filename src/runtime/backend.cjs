@@ -224,10 +224,10 @@ async function startBackend({ root, port = PORT, log: writeLog = () => {}, drain
     allowedEmptyStreak = 0;
     if (observation?.kind === 'restricted') onAllowedUids(observation);
   };
-  // The mirror option registers every observed native uid in the picker's
-  // allowlist, so role eligibility must use the same scope — otherwise the
-  // emitted matrix keeps refusing models the picker already grants.
-  const catalogAllowed = current => (allowedMode === 'unrestricted' || current.mirrorNativeAllowlist === true) ? null : allowedUids;
+  // The shared roles layer handles the mirror option's scope widening; the
+  // backend only preserves the scope from the accepted verdict — an explicit
+  // unrestricted mode stays open, everything else keeps the observed uids.
+  const catalogAllowed = () => allowedMode === 'unrestricted' ? null : allowedUids;
   let lastDriftSignature = '';
   const degradedLogged = new Set();
   const onCatalogDegraded = reason => {
@@ -237,7 +237,7 @@ async function startBackend({ root, port = PORT, log: writeLog = () => {}, drain
   };
   const getCatalog = () => {
     const current = config();
-    const catalog = safeCatalog(current.enabled === false ? { ...current, providers: [] } : current, [...observedNatives.values()], catalogAllowed(current), null, onCatalogDegraded);
+    const catalog = safeCatalog(current.enabled === false ? { ...current, providers: [] } : current, [...observedNatives.values()], catalogAllowed(), null, onCatalogDegraded);
     // Sidekick order drift is only possible through a vendor change or our own
     // mirrors leaking back; surface it once per distinct signature instead of
     // letting the min-order rule hide it forever.
@@ -346,7 +346,7 @@ async function startBackend({ root, port = PORT, log: writeLog = () => {}, drain
     try {
       body = await collect(request);
       const format = wire.decode(body, request.headers);
-      const current = config(), catalog = safeCatalog(current.enabled === false ? { ...current, providers: [] } : current, [...observedNatives.values()], catalogAllowed(current), null, onCatalogDegraded);
+      const current = config(), catalog = safeCatalog(current.enabled === false ? { ...current, providers: [] } : current, [...observedNatives.values()], catalogAllowed(), null, onCatalogDegraded);
       if (rpc.endsWith('/AssignModel')) {
         // Anything outside the AssignModelRequest table above means the client
         // started sending intent we never modeled. Observation only: field
@@ -472,20 +472,43 @@ async function startBackend({ root, port = PORT, log: writeLog = () => {}, drain
   log('ready', { port: server.address().port, version: VERSION });
   return { port: server.address().port, close, stopped, server };
 }
+// Death forensics frames: a tightly allowlisted projection of the error
+// stack — sanctioned relative source paths or node core frames only, never
+// function names, messages, absolute paths or the raw stack. Anything outside
+// the allowlist is dropped rather than redacted.
+function fatalFrames(error) {
+  const stack = typeof error?.stack === 'string' ? error.stack.slice(0, 8192) : '';
+  const allowed = new Set(['runtime/backend.cjs', 'runtime/forward.cjs', 'runtime/upstream-proxy.cjs', 'network/proxy-tunnel.cjs', 'protocol/inference.cjs', 'node:internal/assert', 'node:internal/http', 'node:internal/streams/destroy', 'node:_http_client', 'node:_http_agent', 'node:_tls_wrap', 'node:net']);
+  const frames = [];
+  for (const line of stack.split('\n').slice(1, 25)) {
+    const frame = /^\s+at (?:.* \()?((?:node:|\/)[^()]+):(\d{1,6}):(\d{1,6})\)?$/.exec(line);
+    if (!frame) continue;
+    const [, file, row, column] = frame;
+    const name = file.startsWith('node:') ? file : path.relative(path.resolve(__dirname, '..'), file);
+    if (allowed.has(name)) frames.push(`${name}:${row}:${column}`);
+    if (frames.length === 4) break;
+  }
+  return frames;
+}
+
 if (require.main === module) {
   const root = process.argv[2];
   if (!root) process.exit(2);
   const logFile = path.join(root, 'runtime.log');
+  let currentInstanceId;
   const log = (event, data = {}, instanceId) => {
+    if (instanceId) currentInstanceId = instanceId;
     try {
       if (fs.existsSync(logFile) && fs.statSync(logFile).size > 2 * 1024 * 1024) fs.renameSync(logFile, logFile + '.previous');
-      fs.appendFileSync(logFile, JSON.stringify({ time: new Date().toISOString(), event, ...data, instanceId }) + '\n', { mode: 0o600 });
+      fs.appendFileSync(logFile, JSON.stringify({ time: new Date().toISOString(), event, ...data, instanceId: currentInstanceId }) + '\n', { mode: 0o600 });
     } catch {}
   };
   // Death forensics: only codes/names/enums may be logged — never message
   // text, which can carry request fragments or credentials.
   process.on('uncaughtException', error => {
-    log('uncaught-exception', { code: error?.code || 'unknown', name: error?.name || 'Error' });
+    let frames = [];
+    try { frames = fatalFrames(error); } catch {}
+    log('uncaught-exception', { code: error?.code || 'unknown', name: error?.name || 'Error', ...(frames.length ? { frames } : {}) });
     process.exit(1);
   });
   process.on('unhandledRejection', reason => log('unhandled-rejection', { code: reason?.code || 'unknown' }));
@@ -499,4 +522,4 @@ if (require.main === module) {
     log('startup-error', { code: 'startup_failed' }); process.exit(1);
   });
 }
-module.exports = { startBackend };
+module.exports = { startBackend, fatalFrames };

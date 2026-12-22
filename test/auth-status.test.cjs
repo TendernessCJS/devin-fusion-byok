@@ -9,7 +9,7 @@ const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../src/runtime/host/auth-status.cjs'), 'utf8');
 const NATIVE_MAIN = '/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/dist/extension.js';
 const clone = value => JSON.parse(JSON.stringify(value));
-const { s, v, m, parseFields } = require('../src/protocol/wire.cjs');
+const { s, v, m, str, parseFields } = require('../src/protocol/wire.cjs');
 const realCatalog = require('../src/catalog.cjs');
 const cat = (...parts) => Buffer.concat(parts.flat());
 const modelEntry = uid => m(1, cat(s(1, uid), s(22, uid)));
@@ -49,6 +49,7 @@ function fixture({ augmentResult, collectResult, catalog = { models: [] }, enabl
     nativeMainPath: NATIVE_MAIN, getCatalog: () => catalog,
     log: (event, fields) => logs.push({ event, fields }),
     isEnabled: () => enabled,
+    canRetire: () => true,
     onNativeModels: entries => natives.push(entries), ...options });
   const status = extra => ({
     apiKey: 'key', apiServerUrl: 'https://server.codeium.com',
@@ -89,6 +90,49 @@ test('rewrites the stored userStatus payload through augmentCatalog and preserve
   assert.equal(handle.status.rewrites, 1);
   // The caller's object is never mutated.
   assert.equal(Buffer.from(input.userStatusProtoBinaryBase64, 'base64').equals(f.payload), true);
+});
+
+test('retirement waits for catalog authority: additive before ready, destructive after', () => {
+  // One hook instance whose authority probe flips mid-flight: the first write
+  // (catalog not yet authoritative) is additive-only — the new emit lands but
+  // stale own rows and hidden natives survive; once authoritative, the same
+  // input retires both while preserving the emit and the valid native.
+  let authoritative = false;
+  const ownRaw = cat(s(1, 'new-own'), s(22, 'dfbyok-new-x'));
+  const catalog = { models: [{ uid: 'dfbyok-new-x', label: 'new-own', raw: ownRaw }],
+    hiddenNativeModelUids: ['native-hidden'] };
+  const payload = statusPayload('native-1', 'dfbyok-stale', 'native-hidden');
+  const f = fixture({ catalog, payload });
+  const handle = f.install({ canRetire: () => authoritative });
+  const uidsOf = buffer => {
+    const list = parseFields(buffer).find(field => field.number === 33 && field.wire === 2);
+    if (!list) return [];
+    return parseFields(list.value).filter(entry => entry.number === 1 && entry.wire === 2)
+      .map(entry => str(entry.value, 22) || str(entry.value, 1));
+  };
+  // Replay rewrites destructively, so it refuses before any ordinary write.
+  const refused = handle.refresh();
+  assert.equal(refused.ok, false);
+  assert.equal(refused.reason, 'catalog-not-ready');
+
+  f.api.setAuthStatus(f.status());
+  assert.equal(f.augmentCalls.at(-1).options.retireOwn, false, 'not yet authoritative: additive-only');
+  assert.equal(f.augmentCalls.at(-1).options.preserveUnemitted, true);
+  const first = uidsOf(Buffer.from(f.calls.at(-1).args[0].userStatusProtoBinaryBase64, 'base64'));
+  assert.ok(first.includes('dfbyok-new-x'), 'the new emit lands even before authority');
+  assert.ok(first.includes('dfbyok-stale'), 'stale own rows survive the additive pass');
+  assert.ok(first.includes('native-hidden'), 'hidden natives survive the additive pass');
+  assert.ok(first.includes('native-1'), 'valid natives are preserved');
+
+  authoritative = true;
+  f.api.setAuthStatus(f.status());
+  assert.equal(f.augmentCalls.at(-1).options.retireOwn, true, 'authoritative: retirement active');
+  assert.equal(f.augmentCalls.at(-1).options.preserveUnemitted, false);
+  const second = uidsOf(Buffer.from(f.calls.at(-1).args[0].userStatusProtoBinaryBase64, 'base64'));
+  assert.ok(!second.includes('dfbyok-stale'), 'stale own rows retire once authoritative');
+  assert.ok(!second.includes('native-hidden'), 'hidden natives retire once authoritative');
+  assert.ok(second.includes('dfbyok-new-x'), 'the emit survives retirement');
+  assert.ok(second.includes('native-1'), 'the valid native survives retirement');
 });
 
 test('passes null, missing and unchanged payloads through untouched', () => {

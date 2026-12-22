@@ -484,6 +484,7 @@ function createRuntimeSession({ root, extensionPath, subscriptions, config, conf
       if (!storeDbPath) log('auth-store-path-unresolved', { uri: Boolean(context?.globalStorageUri) });
       state.authStatus = installAuthStatusInjection({ nativeMainPath: nativeMain, getCatalog: catalog, log,
         isEnabled: () => !isSuperseded(generation) && !state.activationDisposed,
+        canRetire: () => catalogSync.read().authoritative === true,
         authStoreDbPath: storeDbPath,
         onNativeModels: entries => { try { catalogSync.observeModels(entries); } catch {} } });
       // A foreign wrapper that won the method after our install leaves the hook

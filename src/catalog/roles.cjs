@@ -429,6 +429,8 @@ function roleSelected(ref, refs, defaultSelected) {
   return defaultSelected || refs.inclusions.has(key);
 }
 
+const effectiveAllowed = (config, allowedUids) => config.mirrorNativeAllowlist === true ? null : normalizeAllowedUids(allowedUids);
+
 // One pure pass over the observation both catalog builders share. It keeps the
 // two hidden-uid semantics the callers use side by side — the catalog reads the
 // direct blacklist while the role list works with the family-expanded one — and
@@ -437,7 +439,7 @@ function roleSelected(ref, refs, defaultSelected) {
 // each call recomputes from its arguments and callers reuse the object only
 // within one operation.
 function analyzeRoles(config = {}, nativeModels = [], allowedUids = null) {
-  const allowed = normalizeAllowedUids(allowedUids);
+  const allowed = effectiveAllowed(config, allowedUids);
   const hidden = new Set(Array.isArray(config.hiddenNativeModelUids) ? config.hiddenNativeModelUids : []);
   const hiddenExpanded = expandHiddenByFamily(hidden, nativeModels, entry => entry && entry.uid, entry => (entry && entry.familyUid) || '');
   const catalogOfficialRoles = discoverOfficialRoles(nativeModels, hidden, config);
@@ -452,7 +454,7 @@ function analyzeRoles(config = {}, nativeModels = [], allowedUids = null) {
 }
 
 function buildRoleLists(config = {}, nativeModels = [], allowedUids = null, analysis = null) {
-  const allowed = analysis ? analysis.allowed : normalizeAllowedUids(allowedUids);
+  const allowed = analysis ? analysis.allowed : effectiveAllowed(config, allowedUids);
   const hiddenSet = analysis ? analysis.hiddenExpanded : expandHiddenByFamily(
     new Set(Array.isArray(config.hiddenNativeModelUids) ? config.hiddenNativeModelUids : []),
     nativeModels, entry => entry && entry.uid, entry => (entry && entry.familyUid) || '');

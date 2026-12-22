@@ -177,11 +177,16 @@ function evaluateLiveTraffic(events, runtimeVerdict, { requireLive, since } = {}
   const result = { observed: active.length, completed: 0, failed: 0,
     fusionAssignments: fusionEvents.length,
     lastFusionComposition: lastFusion ? { path: lastFusion.path, lead: lastFusion.lead, sidekick: lastFusion.sidekick } : null,
-    nativeChatCompletions: 0 };
+    nativeChatCompletions: 0, nativeChatFailures: { http: 0, transport: 0 } };
   for (const event of active) {
     if (event.event === 'chat-complete' && event.status === 200) result.completed++;
     else if (event.event === 'chat-complete' || event.event === 'chat-error' || event.event === 'request-error') result.failed++;
-    if (validNativeChat(event)) result.nativeChatCompletions++;
+    if (validNativeChat(event)) {
+      result.nativeChatCompletions++;
+      if (event.status < 200 || event.status >= 300) result.nativeChatFailures.http++;
+    } else if (event.rpc === 'GetChatMessage' && (event.event === 'forward-failed' || event.event === 'forward-timeout')) {
+      result.nativeChatFailures.transport++;
+    }
   }
   const catalogRewriteFailures = active.filter(catalogRewriteFailed).length;
   if (catalogRewriteFailures) result.catalogRewriteFailures = catalogRewriteFailures;
@@ -469,6 +474,8 @@ async function main() {
   }
   const liveTraffic = evaluateLiveTraffic(events, runtimeVerdict, { requireLive, since });
   push('live-traffic', liveTraffic.level, liveTraffic.message, liveTraffic.data);
+  const { http, transport } = liveTraffic.data.nativeChatFailures;
+  if (http || transport) push('native-traffic', 'WARN', `当前 backend 观察窗原生推理失败: HTTP 非 2xx ${http} 次，转发失败/超时 ${transport} 次（与 BYOK 完成分别统计）`);
 
   // E. optional narrow tests
   let tests = null;

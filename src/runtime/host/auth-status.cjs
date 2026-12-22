@@ -31,7 +31,7 @@ function ownMarkers(buffer) {
 // refreshed through no longer exists — so calls settle without emitting any
 // coordination events.
 function installAuthStatusInjection({ nativeMainPath, getCatalog, log = () => {},
-  isEnabled = () => true, onNativeModels,
+  isEnabled = () => true, canRetire = () => false, onNativeModels,
   authStoreDbPath, readStore = () => readAuthStatusDetailed({ dbPath: authStoreDbPath }) } = {}) {
   if (typeof nativeMainPath !== 'string' || !nativeMainPath || typeof getCatalog !== 'function') {
     throw new TypeError('nativeMainPath and a getCatalog function are required');
@@ -79,7 +79,7 @@ function installAuthStatusInjection({ nativeMainPath, getCatalog, log = () => {}
   // uid resolves to its exact raw entry and no directly hidden uid survives.
   // Verifying the output (not the input) is what lets a legitimately
   // idempotent payload pass through unrewritten.
-  function verify(next, catalog) {
+  function verify(next, catalog, retireOwn) {
     const verdict = validateProtoCatalog(next, { rpc: USER_STATUS_RPC, allowEmpty: true });
     if (!verdict.ok) return { ok: false, code: verdict.code };
     const models = Array.isArray(catalog?.models) ? catalog.models : [];
@@ -90,23 +90,26 @@ function installAuthStatusInjection({ nativeMainPath, getCatalog, log = () => {}
       const entry = present.get(model.uid);
       if (!entry || !Buffer.isBuffer(model.raw) || !entry.equals(model.raw)) return { ok: false, code: 'emit-unverified' };
     }
-    for (const uid of hidden) if (present.has(uid)) return { ok: false, code: 'emit-unverified' };
+    // Non-authoritative mode is deliberately additive-only: with the native
+    // catalog not yet authoritative, neither stale own entries nor the hide
+    // list are removed, so the verification must not demand their absence.
+    if (retireOwn) for (const uid of hidden) if (present.has(uid)) return { ok: false, code: 'emit-unverified' };
     return { ok: true, entries: verdict.entries, uids: verdict.uids };
   }
 
-  function augment(value, catalog) {
+  function augment(value, catalog, retireOwn) {
     const encoded = value.userStatusProtoBinaryBase64;
     const payload = Buffer.from(encoded, 'base64');
     if (!payload.length) return { ok: false, code: 'malformed-payload' };
     const skipped = [];
     let next;
     try {
-      next = augmentCatalog(payload, { rpc: USER_STATUS_RPC, format: {}, catalog, retireOwn: true,
+      next = augmentCatalog(payload, { rpc: USER_STATUS_RPC, format: {}, catalog, retireOwn, preserveUnemitted: !retireOwn,
         onSkip: code => { if (typeof code === 'string') skipped.push(code); } });
     } catch { return { ok: false, code: 'transform-failed' }; }
     if (skipped.length) return { ok: false, code: skipped[0] };
     if (!Buffer.isBuffer(next) || !next.length) return { ok: false, code: 'transform-failed' };
-    const checked = verify(next, catalog);
+    const checked = verify(next, catalog, retireOwn);
     if (!checked.ok) return { ok: false, code: checked.code };
     return { ok: true, next };
   }
@@ -118,7 +121,9 @@ function installAuthStatusInjection({ nativeMainPath, getCatalog, log = () => {}
     if (typeof encoded === 'string' && encoded && enabled()) {
       collect(input);
       const catalog = snapshot();
-      const rewritten = augment(input, catalog);
+      let retireOwn = false;
+      try { retireOwn = canRetire() === true; } catch {}
+      const rewritten = augment(input, catalog, retireOwn);
       // A transform that cannot produce verifiable bytes degrades to the
       // untouched call: the native write still runs, nothing is rewritten.
       if (rewritten.ok && !nextEquals(input, rewritten.next)) {
@@ -179,6 +184,11 @@ function installAuthStatusInjection({ nativeMainPath, getCatalog, log = () => {}
 
   function refreshCaptured() {
     if (disposed || !active) return { ok: false, reason: 'inactive' };
+    // Replay rewrites destructively (retireOwn), so it must wait for the
+    // authoritative native catalog — failing closed when the probe throws.
+    let ready = false;
+    try { ready = canRetire() === true; } catch { ready = false; }
+    if (!ready) return { ok: false, reason: 'catalog-not-ready' };
     const replay = replayInput();
     if (!replay.input) {
       const verdict = { ok: false, reason: replay.reason };
@@ -187,7 +197,7 @@ function installAuthStatusInjection({ nativeMainPath, getCatalog, log = () => {}
     }
     const input = replay.input;
     const catalog = snapshot();
-    const rewritten = augment(input, catalog);
+    const rewritten = augment(input, catalog, true);
     if (!rewritten.ok) return { ok: false, reason: rewritten.code };
     if (nextEquals(input, rewritten.next)) return { ok: false, reason: 'no-change', source: replay.source };
     const before = Buffer.from(input.userStatusProtoBinaryBase64, 'base64');

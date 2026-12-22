@@ -107,7 +107,7 @@ test('live traffic: only old-tagged and untagged completions do not qualify as c
   ].join('\n'), 24, NOW);
   const verdict = evaluateLiveTraffic(events, LIVE_RUNTIME, { requireLive: 'byok' });
   assert.equal(verdict.level, 'FAIL');
-  assert.deepEqual(verdict.data, { observed: 0, completed: 0, failed: 0, fusionAssignments: 0, lastFusionComposition: null, nativeChatCompletions: 0 });
+  assert.deepEqual(verdict.data, { observed: 0, completed: 0, failed: 0, fusionAssignments: 0, lastFusionComposition: null, nativeChatCompletions: 0, nativeChatFailures: { http: 0, transport: 0 } });
 });
 
 test('live traffic: a current tagged success after the cutoff passes strict BYOK but not strict Fusion', () => {
@@ -210,6 +210,26 @@ test('a complete native-chat HTTP 503 counts as a response but never passes stri
   assert.deepEqual(aggregateLog(events).nativeChatStatus, { '503': 1 });
 });
 
+test('live traffic: native chat failures classify separately without falsifying strict BYOK', () => {
+  const events = parseLogLines([
+    line('2026-11-09T11:30:00Z', 'chat-complete', { status: 200, instanceId: 'current' }),
+    nativeChatLine('2026-11-09T11:31:00Z', { status: 503, durationMs: 50 }),
+    line('2026-11-09T11:32:00Z', 'forward-failed', { rpc: 'GetChatMessage', phase: 'connect', instanceId: 'current' }),
+    line('2026-11-09T11:33:00Z', 'forward-timeout', { rpc: 'GetChatMessage', phase: 'body', instanceId: 'current' }),
+    line('2026-11-09T11:34:00Z', 'forward-failed', { rpc: 'GetUserStatus', phase: 'connect', instanceId: 'current' }),
+    line('2026-11-09T11:35:00Z', 'forward-failed', { rpc: 'GetChatMessage', phase: 'connect', instanceId: 'old' }),
+    nativeChatLine('2026-11-09T11:36:00Z', { status: 503, instanceId: 'old' }),
+    line('2026-11-09T11:15:00Z', 'forward-failed', { rpc: 'GetChatMessage', phase: 'connect', instanceId: 'current' }),
+  ].join('\n'), 24, NOW);
+  const verdict = evaluateLiveTraffic(events, LIVE_RUNTIME,
+    { requireLive: 'byok', since: since('2026-11-09T11:20:00Z') });
+  assert.equal(verdict.level, 'PASS', 'native failures never falsify the strict BYOK flow result');
+  assert.equal(verdict.data.failed, 0);
+  assert.equal(verdict.data.completed, 1);
+  assert.deepEqual(verdict.data.nativeChatFailures, { http: 1, transport: 2 });
+  assert.equal(verdict.data.nativeChatCompletions, 1, 'the old-instance 503 is excluded');
+});
+
 test('invalid native-chat payloads are ignored and never echoed', () => {
   const events = parseLogLines([
     nativeChatLine('2026-11-09T11:21:00Z', { model: 'hostile-extra' }),
@@ -255,7 +275,7 @@ test('live traffic: a cutoff after the success excludes it', () => {
   const verdict = evaluateLiveTraffic(events, LIVE_RUNTIME,
     { requireLive: 'byok', since: since('2026-11-09T11:40:00Z') });
   assert.equal(verdict.level, 'FAIL');
-  assert.deepEqual(verdict.data, { observed: 0, completed: 0, failed: 0, fusionAssignments: 0, lastFusionComposition: null, nativeChatCompletions: 0 });
+  assert.deepEqual(verdict.data, { observed: 0, completed: 0, failed: 0, fusionAssignments: 0, lastFusionComposition: null, nativeChatCompletions: 0, nativeChatFailures: { http: 0, transport: 0 } });
 });
 
 test('live traffic: a current tagged chat-error after a tagged 200 warns by default and fails strict mode', () => {
@@ -279,7 +299,7 @@ test('live traffic: a WARN runtime verdict never qualifies traffic', () => {
   const runtime = { ...LIVE_RUNTIME, level: 'WARN' };
   const relaxed = evaluateLiveTraffic(events, runtime);
   assert.equal(relaxed.level, 'INFO');
-  assert.deepEqual(relaxed.data, { observed: 0, completed: 0, failed: 0, fusionAssignments: 0, lastFusionComposition: null, nativeChatCompletions: 0 });
+  assert.deepEqual(relaxed.data, { observed: 0, completed: 0, failed: 0, fusionAssignments: 0, lastFusionComposition: null, nativeChatCompletions: 0, nativeChatFailures: { http: 0, transport: 0 } });
   const strict = evaluateLiveTraffic(events, runtime, { requireLive: 'byok' });
   assert.equal(strict.level, 'FAIL');
   assert.equal(strict.data.completed, 0);

@@ -1029,7 +1029,7 @@ test('move no-ops at the boundaries without writing, rejects bad deltas, and nor
     'modelPatch preserved the stored order through unrelated edits');
 });
 
-test('publicState treats the mirror option as an unrestricted allowlist, matching the backend scope', () => {
+test('publicState treats the mirror option as an unrestricted allowlist, matching the backend scope', async () => {
   const observed = [
     { uid: 'swe-2-max', label: 'SWE-2 Max', disabled: false, isModelRouter: false, harnessUids: ['swe-1p6', 'swe-1p5'] },
     { uid: 'swe-odd', label: 'Odd', disabled: false, isModelRouter: false, harnessUids: ['odd-harness'] },
@@ -1046,6 +1046,23 @@ test('publicState treats the mirror option as an unrestricted allowlist, matchin
   assert.ok(off.fusionCount < unrestricted.fusionCount, 'the restricted allowlist shrinks the mirrored matrix');
   assert.equal(on.fusionCount, unrestricted.fusionCount);
   assert.deepEqual(sidekickUids(on), sidekickUids(unrestricted));
+
+  // The same widening must hold on the shared buildCatalog/manager validation
+  // path: a mirrored restricted snapshot carries the fusion, and the panel
+  // manager accepts selecting exactly it — while mirror-off rejects it.
+  const mirrorConfig = { ...input, mirrorNativeAllowlist: true };
+  const nonMirrorRestrictedCatalog = buildCatalog(input, observed, restricted);
+  const mirroredRestrictedCatalog = buildCatalog(mirrorConfig, observed, restricted);
+  const mirroredUid = Object.keys(buildCatalog(mirrorConfig, observed, null).fusions)
+    .find(uid => !Object.hasOwn(nonMirrorRestrictedCatalog.fusions, uid));
+  assert.ok(mirroredUid, 'the fixture must produce a fusion only the widened scope emits');
+  assert.ok(Object.hasOwn(mirroredRestrictedCatalog.fusions, mirroredUid),
+    'buildCatalog centralizes the mirror scope even with a restricted snapshot');
+  const m = memory({ config: mirrorConfig, nativeModels: () => observed, nativeAllowedUids: () => restricted });
+  await m.manager.dispatch('selectFusion', { uid: mirroredUid });
+  assert.deepEqual(m.selections, [mirroredUid], 'the mirrored fusion selects its exact uid');
+  const offManager = memory({ config: input, nativeModels: () => observed, nativeAllowedUids: () => restricted });
+  await assert.rejects(() => offManager.manager.dispatch('selectFusion', { uid: mirroredUid }), PanelInputError);
 });
 
 test('family variants count distinct dimension signatures while members stay whole', () => {
