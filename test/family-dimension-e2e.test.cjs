@@ -277,6 +277,36 @@ test('installed-renderer probe: missing assets dir skips, present-but-drifted fa
     /layout changed.*2 bundles/);
 });
 
+test('installed-renderer probe: the option flattener resolves through the real import->export chain', t => {
+  // Minimal synthetic install: the picker bundle imports the flattener under
+  // a re-exported alias, the sibling chunk exports the real implementation.
+  const picker = [
+    'import{A as X}from"./chunk-app-initial-x.js";',
+    'function PI(e,t=null,n=!1){let r=X(e.options),i=t?new Map(t.models.map(e=>[e.modelUid,e])):void 0;if(t&&n)return r;return r}',
+    'function MI(e){return{label:e.name,modelUid:e.value,icon:NI(e,0),supportsImages:NO(e)}}',
+    'function FI(e,t){return t?{...t,label:e.label,icon:e.icon,displayOption:e.displayOption,provider:e.provider}:e}',
+    'function HI(e,t){return{...FI(MI(e),t),label:t.label,icon:void 0,displayOption:t.displayOption}}',
+    'var z={catalogMisses:m}}var m=[];'
+  ].join('');
+  const flattenerChunk = 'export{pS as A};var pS=e=>e.flatMap(e=>`group`in e?e.options:[e]);';
+  const root = tempRoot(t, {});
+  const assetsDir = path.join(root, 'out/vs/workbench/devin-webapp-host/assets');
+  const write = chunkSource => {
+    fs.mkdirSync(assetsDir, { recursive: true });
+    fs.writeFileSync(path.join(assetsDir, 'chunk-home-page-x.js'), picker);
+    fs.writeFileSync(path.join(assetsDir, 'chunk-app-initial-x.js'), chunkSource);
+  };
+  write(flattenerChunk);
+  const h = helperAt(root);
+  assert.equal(typeof h.loadWebappPicker(), 'function', 'the real chain yields the picker');
+  // Same export surface but drifted semantics must fail as a missing anchor.
+  write('export{pS as A};var pS=e=>e.flatMap(e=>`group`in e?e.options:[]);');
+  assert.throws(() => h.loadWebappPicker(), /option flattener/);
+  // A re-aliased export breaks the chain and must fail loudly.
+  write('export{pS as Z};var pS=e=>e.flatMap(e=>`group`in e?e.options:[e]);');
+  assert.throws(() => h.loadWebappPicker(), /layout changed|export|option flattener/);
+});
+
 test('installed-renderer probe: a file at the assets path or fs failures fail loudly, never skip', t => {
   // The assets path existing as a regular file is drift, not absence.
   const fileRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dfbyok-file-'));

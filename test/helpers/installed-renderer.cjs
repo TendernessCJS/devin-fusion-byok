@@ -79,8 +79,46 @@ const esc = name => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // option values absent from catalog.models become catalogMisses (dropped from
 // the UI), catalog models present in the options render under catalog.sorts.
 // Extracts the real intersection function; icon/image lookups are stubbed.
-// 3.18.2 split the flattener into another chunk and dropped the display and
-// disabled merge surfaces, so those equivalents are inlined in the harness.
+// 3.18.2 split the flattener into the app-initial chunk and dropped the
+// display and disabled merge surfaces; the flattener is resolved through the
+// real import->export chain and its implementation shape verified, never
+// inlined by hand.
+// Resolves a re-exported helper through the real ESM import->export chain:
+// the picker bundle imports the flattener from a sibling chunk, which exports
+// it under yet another minified name. Every step fails loudly — a missing or
+// duplicated binding, an unreadable chunk or a drifted implementation shape
+// is a layout change, never a silent skip.
+function resolveImportedFlattener(bundle, localName) {
+  const source = bundle.source;
+  const imported = [];
+  for (const statement of source.matchAll(/import\{([^}]*)\}from"([^"]+)"/g)) {
+    for (const spec of statement[1].split(',')) {
+      const parts = spec.trim().match(/^([\w$]+)(?:\s+as\s+([\w$]+))?$/);
+      if (!parts) continue;
+      const local = parts[2] || parts[1];
+      if (local === localName) imported.push({ exported: parts[1], specifier: statement[2] });
+    }
+  }
+  if (imported.length !== 1) throw new Error(`installed Devin layout changed: flattener import binding for '${localName}' matches ${imported.length} specs`);
+  const target = path.resolve(path.dirname(bundle.file), imported[0].specifier);
+  let chunk;
+  try { chunk = fs.readFileSync(target, 'utf8'); }
+  catch (error) { throw new Error(`installed Devin layout changed: ${target} unreadable (${error.code || error.message})`); }
+  const exported = [];
+  for (const block of chunk.matchAll(/export\{([^}]*)\}/g)) {
+    for (const spec of block[1].split(',')) {
+      const parts = spec.trim().match(/^([\w$]+)(?:\s+as\s+([\w$]+))?$/);
+      if (!parts) continue;
+      if ((parts[2] || parts[1]) === imported[0].exported) exported.push(parts[1]);
+    }
+  }
+  if (exported.length !== 1) throw new Error(`installed Devin layout changed: flattener export '${imported[0].exported}' matches ${exported.length} internal names`);
+  const shape = new RegExp('(?:^|[,;])\\s*(?:var\\s+)?' + esc(exported[0]) + '=(e=>e\\.flatMap\\(e=>`group`in e\\?e\\.options:\\[e\\]\\))', 'g');
+  const hits = [...chunk.matchAll(shape)];
+  if (hits.length !== 1) throw new Error('installed Devin anchor not found: option flattener');
+  return hits[0][1];
+}
+
 function loadWebappPicker(root) {
   const bundle = webappBundle(root);
   if (!bundle) throw new Error('installed Devin webapp picker bundle not found');
@@ -90,7 +128,8 @@ function loadWebappPicker(root) {
   const merge = required(source.match(/function ([\w$]+)\(e,t\)\{return t\?\{\.\.\.t,label:e\.label,icon:e\.icon,displayOption:e\.displayOption/), 'catalog merge');
   const optionMerge = required(source.match(new RegExp(`function ([\\w$]+)\\(e,t\\)\\{return\\{\\.\\.\\.${esc(merge[1])}\\(${esc(mapper[1])}\\(e\\),t\\),label:t\\.label,icon:void 0,displayOption:t\\.displayOption\\}\\}`)), 'catalog option merge');
   const misses = required(source.match(/catalogMisses:([\w$]+)\}\}var \1/), 'miss bucket');
-  const code = `var ${pick[2]}=e=>e.flatMap(e=>'group' in e?e.options:[e]);var ${misses[1]}=[];`
+  const flattener = resolveImportedFlattener(bundle, pick[2]);
+  const code = `var ${pick[2]}=${flattener};var ${misses[1]}=[];`
     + `${functionSource(source, mapper[1])};${functionSource(source, merge[1])};${functionSource(source, optionMerge[1])};${functionSource(source, pick[1])};${pick[1]}`;
   return vm.runInNewContext(code, { [mapper[2]]: () => null, [mapper[3]]: () => undefined });
 }
